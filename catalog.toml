@@ -1,7 +1,7 @@
 [[plugin]]
 id = "nic/monitors"
 name = "Monitor Manager"
-version = "0.2.0"
+version = "0.3.0"
 author = "nic"
 license = "MIT"
 icon = "device-desktop"
