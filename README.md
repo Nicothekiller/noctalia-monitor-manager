@@ -55,9 +55,12 @@ noctalia msg plugin nic/monitors:state all revert
   Applies go through `hyprctl eval 'hl.monitor({...})'` because `hyprctl keyword`
   is rejected by non-legacy parsers. Re-enables always send `disabled = false`
   explicitly (omitting it leaves the output off).
-- Runtime-only: applied rules vanish on Hyprland restart (intended for a
-  nomadic multi-machine setup). **Copy Lua** copies equivalent
-  `hl.monitor({...})` lines for manual saving elsewhere.
+- After Apply or Apply all, the service verifies the result and remembers it in
+  RAM until the service stops. If a matching display on the same connector
+  loses its settings, the service checks again on the next poll before trying
+  to restore them. It checks that the mode or mirror source is available and
+  tries at most twice per incident. Revert drops the remembered rules for the
+  outputs in its snapshot. **Copy Lua** is available for manual saving.
 - `hyprctl monitors all -j` is the source of modes/geometry; reported mode
   strings have any `Hz` suffix stripped before use in rules. `mirrorOf` is
   `"none"` or a monitor *id* string, resolved to a name via the `id` field.

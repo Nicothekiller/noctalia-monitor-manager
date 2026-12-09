@@ -22,14 +22,6 @@ local statusMsg = noctalia.state.get("monitors.status") or noctalia.tr("status_i
 -- Per-monitor form state. Initialized from polled data, never overwritten
 -- while the monitor stays connected, so polling can't clobber edits.
 local drafts = {}
--- Set before a user-initiated apply/revert: the next poll then re-inits
--- those drafts from reality (converges e.g. a stale mirror select), while
--- routine polls leave in-progress edits alone. Narrowly scoped so a single
--- Apply doesn't wipe edits on other cards. (Tiny race: a routine poll
--- landing mid-apply consumes the pending resync early; worst case the
--- select stays stale until Refresh — the pre-existing behavior.)
-local resyncNames = {}
-local resyncAll = false
 -- Fallback mover selections (0-based indices into the option lists).
 local moveWsIdx = 0
 local moveMonIdx = 0
@@ -173,8 +165,8 @@ local function wsChip(w)
     key = "ws-" .. tostring(w.id),
     dragType = WS_DRAG,
     payload = tostring(w.id),
-    previewAncestor = 1,
-    liftFromLayout = true,
+    previewAncestor = 0,
+    liftFromLayout = false,
     tooltip = "Drag to another monitor",
   }, {
     ui.row({
@@ -229,15 +221,19 @@ local function monitorCard(mon)
 
   local posExtra = nil
   if posIsCustom then
-    posExtra = ui.row({ gap = 8, align = "center" }, {
-      ui.label({ text = noctalia.tr("custom_x"), color = "on_surface_variant" }),
-      ui.input({ key = "x-" .. name, value = draft.customX, placeholder = "0", onChange = function(v)
-        drafts[name].customX = v
-      end }),
-      ui.label({ text = noctalia.tr("custom_y"), color = "on_surface_variant" }),
-      ui.input({ key = "y-" .. name, value = draft.customY, placeholder = "0", onChange = function(v)
-        drafts[name].customY = v
-      end }),
+    posExtra = ui.column({ gap = 6 }, {
+      ui.row({ gap = 8, align = "center" }, {
+        ui.label({ text = noctalia.tr("custom_x"), color = "on_surface_variant" }),
+        ui.input({ key = "x-" .. name, value = draft.customX, width = 100, placeholder = "0", onChange = function(v)
+          drafts[name].customX = v
+        end }),
+      }),
+      ui.row({ gap = 8, align = "center" }, {
+        ui.label({ text = noctalia.tr("custom_y"), color = "on_surface_variant" }),
+        ui.input({ key = "y-" .. name, value = draft.customY, width = 100, placeholder = "0", onChange = function(v)
+          drafts[name].customY = v
+        end }),
+      }),
     })
   end
 
@@ -275,7 +271,12 @@ local function monitorCard(mon)
       ui.row({ gap = 6 }, badges),
     }),
     ui.label({
-      text = string.format("%s: %s %dx%d s=%s", noctalia.tr("current"), currentModeString(mon), mon.x, mon.y, tostring(mon.scale)),
+      text = string.format("%s: %s s=%s", noctalia.tr("current"), currentModeString(mon), tostring(mon.scale)),
+      fontSize = 12,
+      color = "on_surface_variant",
+    }),
+    ui.label({
+      text = string.format("%s: %d   %s: %d", noctalia.tr("custom_x"), mon.x, noctalia.tr("custom_y"), mon.y),
       fontSize = 12,
       color = "on_surface_variant",
     }),
@@ -349,7 +350,6 @@ local function monitorCard(mon)
           render()
           return
         end
-        resyncNames[name] = true
         sendCmd({ op = "apply", name = name, snippet = snippet })
       end,
     }),
@@ -416,7 +416,6 @@ local function applyAll()
   if #skipped > 0 then
     statusMsg = noctalia.tr("warn_mirror_target", { target = table.concat(skipped, ", ") })
   end
-  resyncAll = true
   sendCmd({ op = "apply_all", snippets = snippets })
   if #skipped > 0 then
     render()
@@ -442,7 +441,6 @@ function onRefreshClicked()
 end
 
 function onRevertClicked()
-  resyncAll = true
   sendCmd({ op = "revert" })
 end
 
@@ -569,28 +567,23 @@ end
 noctalia.state.watch("monitors.list", function(value)
   if type(value) == "table" then
     monitors = value
-    if resyncAll then
-      resyncAll = false
-      resyncNames = {}
-      for _, mon in ipairs(monitors) do
-        initDraft(mon)
-      end
-    else
-      for name, _ in pairs(resyncNames) do
-        for _, mon in ipairs(monitors) do
-          if mon.name == name then
-            initDraft(mon)
-            break
-          end
-        end
-      end
-      resyncNames = {}
-      syncDrafts()
-    end
+    syncDrafts()
     render()
   end
 end)
 
+-- Only the service's post-write read can reset drafts. Routine polls keep edits.
+noctalia.state.watch("monitors.resync", function(names)
+  if type(names) == "table" then
+    monitors = noctalia.state.get("monitors.list") or monitors
+    for _, mon in ipairs(monitors) do
+      if table.find(names, mon.name) then
+        initDraft(mon)
+      end
+    end
+    render()
+  end
+end)
 noctalia.state.watch("monitors.workspaces", function(value)
   if type(value) == "table" then
     workspaces = value
