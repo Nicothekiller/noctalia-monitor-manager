@@ -51,10 +51,7 @@ noctalia.state.watch("monitors.workspaces", function(value)
   end
 end)
 
-function update()
-  noctalia.setUpdateInterval(2000)
-  render()
-end
+render()
 
 function onClick()
   noctalia.togglePanel("nic/monitors:board")

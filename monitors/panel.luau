@@ -559,6 +559,7 @@ end
 function onOpen(_context)
   syncDrafts()
   render()
+  sendCmd({ op = "refresh" })
 end
 
 function onClose()

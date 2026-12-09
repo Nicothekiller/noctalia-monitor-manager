@@ -41,6 +41,14 @@
   "status_nothing_to_revert": "Nothing to revert.",
   "err_copy_failed": "Copy to clipboard failed.",
   "err_no_hyprctl": "Could not spawn hyprctl — is Hyprland running?",
+  "err_command_exit": "{command} exited with code {code}",
+  "err_unsafe_rule": "Rejected the monitor rule before sending it to Hyprland.",
+  "err_restore_apply": "Could not apply the restore rule: {detail}",
+  "err_restore_read": "Could not verify the restored layout: {detail}",
+  "err_restore_output": "The display disappeared or its identity changed during verification.",
+  "err_restore_mismatch": "Hyprland reported success, but the live settings did not match the applied rule.",
+  "err_workspace_show": "Could not show workspace {ws} on {name}: {detail}",
+  "err_workspace_move": "Could not restore workspace {ws} to {name}: {detail}",
   "err_bad_name": "Invalid monitor name — not applied.",
   "warn_mirror_target": "Mirror target {target} not available — skipped."
 }

@@ -36,6 +36,12 @@ local reading = false
 local readGeneration = 0
 local topologyGeneration = 0
 local reconcile
+local rememberWorkspaces
+local lastWorkspaces = {}
+local workspaceDirty = true
+local workspaceElapsed = 0
+local workspaceGeneration = 0
+local workspaceFallbackMs = 15000
 
 local function setStatus(msg)
   noctalia.state.set("monitors.status", msg)
@@ -43,6 +49,21 @@ end
 
 local function setError(msg)
   noctalia.state.set("monitors.error", msg)
+end
+
+local function commandError(command, result)
+  local detail = (result.stderr or "") .. " " .. (result.stdout or "")
+  detail = string.match(string.gsub(detail, "%s+", " "), "^%s*(.-)%s*$") or ""
+  if #detail > 240 then
+    -- Back up to a UTF-8 character boundary before cutting the output.
+    local cut = 241
+    while cut > 1 and bit32.band(string.byte(detail, cut), 0xc0) == 0x80 do
+      cut -= 1
+    end
+    detail = string.sub(detail, 1, cut - 1) .. "..."
+  end
+  return noctalia.tr("err_command_exit", { command = command, code = tostring(result.exitCode) })
+    .. (detail ~= "" and ": " .. detail or "")
 end
 
 -- Snapshot/extend mode: resolve the live float geometry against the
@@ -97,15 +118,28 @@ local function takeSnapshot()
   end
 end
 
-local function fetchWorkspaces()
+local function fetchWorkspaces(done)
+  workspaceDirty = false
+  workspaceElapsed = 0
+  workspaceGeneration += 1
+  local generation, topology, displayRead = workspaceGeneration, topologyGeneration, readGeneration
+  local function fail(message)
+    setError(message)
+    if done then done(nil) end
+  end
   local accepted = noctalia.runAsync("hyprctl workspaces -j", function(res)
+    if generation ~= workspaceGeneration or topology ~= topologyGeneration or displayRead ~= readGeneration then
+      workspaceDirty = true
+      if done then done(nil) end
+      return
+    end
     if res.exitCode ~= 0 then
-      setError("hyprctl workspaces failed: " .. (res.stderr or ""))
+      fail(commandError("hyprctl workspaces", res))
       return
     end
     local data, err = noctalia.json.decode(res.stdout)
     if data == nil then
-      setError("workspaces parse failed: " .. (err or "?"))
+      fail("workspaces parse failed: " .. (err or "?"))
       return
     end
     local ws = {}
@@ -114,15 +148,30 @@ local function fetchWorkspaces()
         table.insert(ws, { id = w.id, name = w.name or tostring(w.id), monitor = w.monitor or "" })
       end
     end
-    noctalia.state.set("monitors.workspaces", ws)
-    setError(nil)
+    local changed = #ws ~= #lastWorkspaces
+    for i, w in ipairs(ws) do
+      local old = lastWorkspaces[i]
+      if changed or w.id ~= old.id or w.name ~= old.name or w.monitor ~= old.monitor then
+        changed = true
+        break
+      end
+    end
+    if changed then
+      lastWorkspaces = ws
+      noctalia.state.set("monitors.workspaces", ws)
+    end
+    if done then
+      done(ws)
+    elseif not writing then
+      rememberWorkspaces(ws)
+    end
   end)
   if not accepted then
-    setError(noctalia.tr("err_no_hyprctl"))
+    fail(noctalia.tr("err_no_hyprctl"))
   end
 end
 
-local function fetch(done, checkForDrift)
+local function fetch(done, checkForDrift, refreshWorkspaces)
   if done == nil and (reading or writing) then
     return
   end
@@ -130,10 +179,13 @@ local function fetch(done, checkForDrift)
   local generation = readGeneration
   local topology = topologyGeneration
   reading = true
-  local function finish(ok)
+  local function finish(ok, err)
     reading = false
+    if err ~= nil then
+      setError(err)
+    end
     if done ~= nil then
-      done(ok)
+      done(ok, err)
     elseif ok and checkForDrift and topology == topologyGeneration then
       reconcile()
     end
@@ -143,14 +195,12 @@ local function fetch(done, checkForDrift)
       return
     end
     if res.exitCode ~= 0 then
-      setError("hyprctl monitors failed: " .. (res.stderr or ""))
-      finish(false)
+      finish(false, commandError("hyprctl monitors", res))
       return
     end
     local data, err = noctalia.json.decode(res.stdout)
     if data == nil then
-      setError("monitors parse failed: " .. (err or "?"))
-      finish(false)
+      finish(false, "monitors parse failed: " .. (err or "?"))
       return
     end
     local list = {}
@@ -186,17 +236,19 @@ local function fetch(done, checkForDrift)
           scale = m.scale or 1,
           modes = modes,
           mirroredFrom = idToName[tostring(m.mirrorOf)],
+          activeWorkspace = type(m.activeWorkspace) == "table" and m.activeWorkspace.id or nil,
         })
       end
     end
     lastMonitors = list
     noctalia.state.set("monitors.list", list)
-    fetchWorkspaces()
+    if refreshWorkspaces and not writing then
+      fetchWorkspaces()
+    end
     finish(true)
   end)
   if not accepted then
-    setError(noctalia.tr("err_no_hyprctl"))
-    finish(false)
+    finish(false, noctalia.tr("err_no_hyprctl"))
   end
 end
 
@@ -214,16 +266,12 @@ end
 
 local function applyOne(snippet, cb)
   if not snippetSafe(snippet) then
-    cb(false, "unsafe snippet rejected")
+    cb(false, noctalia.tr("err_unsafe_rule"))
     return
   end
   local accepted = noctalia.runAsync("hyprctl eval '" .. snippet .. "'", function(res)
     if res.exitCode ~= 0 then
-      local detail = res.stderr or ""
-      if res.stdout ~= nil and res.stdout ~= "" then
-        detail = detail .. " " .. res.stdout
-      end
-      cb(false, detail)
+      cb(false, commandError("hyprctl eval", res))
     else
       cb(true, nil)
     end
@@ -322,6 +370,107 @@ local function matches(target, mon)
     and (target.x == nil or (mon.x == target.x and mon.y == target.y))
 end
 
+-- Keep the last placement observed while the intended extended state was live.
+-- A mirrored or missing output may already have lost its workspaces.
+rememberWorkspaces = function(workspaces)
+  local byName = monitorsByName()
+  -- Do not treat workspaces displaced onto another tracked output as its own.
+  for name, target in pairs(desired) do
+    if not target.disabled and target.mirror == nil then
+      local mon = byName[name]
+      if not mon or mon.identity ~= target.identity or mon.disabled or mon.mirroredFrom ~= nil then
+        return
+      end
+    end
+  end
+  for name, target in pairs(desired) do
+    local mon = byName[name]
+    if not target.disabled and target.mirror == nil and mon and mon.identity == target.identity and matches(target, mon) then
+      local assigned = {}
+      for _, ws in ipairs(workspaces) do
+        if ws.monitor == name and ws.id > 0 and ws.id % 1 == 0 then
+          assigned[ws.id] = ws.name
+        end
+      end
+      target.workspaces = assigned
+      target.activeWorkspace = mon.activeWorkspace
+    end
+  end
+end
+
+local function dispatchWorkspaceMove(id, monitor, cb)
+  local cmd = string.format('hyprctl dispatch \'hl.dsp.workspace.move({ workspace = %d, monitor = "%s" })\'', id, monitor)
+  if not noctalia.runAsync(cmd, function(res)
+    if res.exitCode == 0 then
+      cb(true, nil)
+    else
+      cb(false, commandError("hyprctl dispatch", res))
+    end
+  end) then
+    cb(false, noctalia.tr("err_no_hyprctl"))
+  end
+end
+
+-- Move only existing numbered workspaces after a verified return to extend.
+-- Do not create workspaces or enforce their placement on later polls.
+local function restoreWorkspaces(target, current, done)
+  local topology = topologyGeneration
+  fetchWorkspaces(function(workspaces)
+    local moves = {}
+    local active
+    for _, ws in ipairs(workspaces or {}) do
+      if target.workspaces[ws.id] == ws.name then
+        if ws.id == target.activeWorkspace then
+          if ws.monitor ~= target.name or current.activeWorkspace ~= ws.id then
+            active = ws.id
+          end
+        elseif ws.monitor ~= target.name then
+          table.insert(moves, ws.id)
+        end
+      end
+    end
+    local function moveNext(i)
+      if topology ~= topologyGeneration then
+        done()
+        return
+      end
+      if moves[i] == nil then
+        if active == nil then
+          done()
+          return
+        end
+        -- The Lua method moves and shows the workspace without focusing the
+        -- output. Recheck existence inside Hyprland so it cannot create one.
+        local cmd = string.format(
+          'hyprctl eval \'local m = hl.get_monitor("%s"); local w = hl.get_workspace(%d); if m and w then if m.set_workspace then m:set_workspace(w) else hl.dispatch(hl.dsp.workspace.move({ workspace = w.id, monitor = m.name })) end end\'',
+          target.name, active
+        )
+        workspaceDirty = true
+        if not noctalia.runAsync(cmd, function(res)
+          if res.exitCode ~= 0 then
+            setError(noctalia.tr("err_workspace_show", { ws = tostring(active), name = target.name,
+              detail = commandError("hyprctl eval", res) }))
+          end
+          done()
+        end) then
+          setError(noctalia.tr("err_workspace_show", { ws = tostring(active), name = target.name,
+            detail = noctalia.tr("err_no_hyprctl") }))
+          done()
+        end
+        return
+      end
+      dispatchWorkspaceMove(moves[i], target.name, function(ok, err)
+        if not ok then
+          setError(noctalia.tr("err_workspace_move", { ws = tostring(moves[i]), name = target.name, detail = err }))
+        end
+        workspaceDirty = true
+        moveNext(i + 1)
+      end)
+    end
+    moveNext(1)
+  end)
+end
+
 local function repairRule(target, mon, byName, enabledCount)
   if target.mirror ~= nil then
     local source = byName[target.mirror]
@@ -372,6 +521,9 @@ reconcile = function()
       target.drift = 0
     elseif matches(target, mon) then
       target.drift = 0
+      if not target.disabled and target.mirror == nil then
+        target.activeWorkspace = mon.activeWorkspace
+      end
       target.attempts = 0
       target.warning = nil
     elseif target.attempts < 2 then
@@ -384,7 +536,7 @@ reconcile = function()
             target.warning = reason
           end
         elseif target.mirror == nil then
-          plain = { target = target, snippet = snippet }
+            plain = { target = target, snippet = snippet, restoreWorkspaces = mon.disabled or mon.mirroredFrom ~= nil }
         else
           mirror = { target = target, snippet = snippet }
         end
@@ -401,17 +553,30 @@ reconcile = function()
   target.drift = 0
   startWrite()
   applyOne(repair.snippet, function(ok, err)
-    fetch(function(readOk)
-      writing = false
+    fetch(function(readOk, readErr)
       local mon = readOk and monitorsByName()[target.name]
       if ok and mon and mon.identity == target.identity and matches(target, mon) then
         setStatus(noctalia.tr("status_restored", { name = target.name }))
+        workspaceDirty = true
+        if repair.restoreWorkspaces and target.workspaces and next(target.workspaces) then
+          restoreWorkspaces(target, mon, function() writing = false end)
+          return
+        end
       elseif target.attempts >= 2 then
         setStatus(noctalia.tr("status_restore_failed", { name = target.name }))
-        if err ~= nil then
-          setError(err)
+        local detail
+        if not ok then
+          detail = noctalia.tr("err_restore_apply", { detail = err })
+        elseif not readOk then
+          detail = noctalia.tr("err_restore_read", { detail = readErr })
+        elseif not mon or mon.identity ~= target.identity then
+          detail = noctalia.tr("err_restore_output")
+        else
+          detail = noctalia.tr("err_restore_mismatch")
         end
+        setError(detail)
       end
+      writing = false
     end)
   end)
 end
@@ -466,6 +631,7 @@ local function applyManual(rules, label)
       else
         setStatus(noctalia.tr("status_applied", { name = label }))
       end
+      if readOk then fetchWorkspaces() end
     end)
   end)
 end
@@ -501,26 +667,27 @@ local function revert()
       else
         setError("revert failed: " .. (err or ""))
       end
+      if readOk then fetchWorkspaces() end
     end)
   end)
 end
 
 local function moveWorkspace(ws, monitor)
   local id = tonumber(ws)
-  if id == nil or monitor == nil or monitor == "" then
+  if writing or id == nil or id % 1 ~= 0 or monitor == nil or monitor == "" then
     return
   end
   if string.find(monitor, "^[%w%-%._/]+$") == nil then
     setError("move failed: invalid monitor name")
     return
   end
-  local cmd = string.format('hyprctl dispatch \'hl.dsp.workspace.move({ workspace = %d, monitor = "%s" })\'', id, monitor)
-  noctalia.runAsync(cmd, function(res)
-    if res.exitCode ~= 0 then
-      setError("move failed: " .. (res.stderr or ""))
+  dispatchWorkspaceMove(id, monitor, function(ok, err)
+    if not ok then
+      setError("move failed: " .. (err or ""))
     else
       setStatus(noctalia.tr("status_moved", { ws = tostring(id), monitor = monitor }))
-      fetch()
+      workspaceDirty = true
+      fetch(nil, false, true)
     end
   end)
 end
@@ -540,29 +707,97 @@ noctalia.state.watch("monitors.cmd", function(cmd)
   elseif cmd.op == "move" then
     moveWorkspace(cmd.ws, cmd.monitor)
   elseif cmd.op == "refresh" then
-    fetch()
+    workspaceDirty = true
+    fetch(nil, false, true)
   end
 end)
 
-function onOutputsChanged()
-  snapshot = nil
+local eventChecks = 0
+local eventTimerPending = false
+
+local function scheduleEventCheck()
+  if eventChecks == 0 or eventTimerPending then
+    return
+  end
+  eventTimerPending = true
+  local generation = topologyGeneration
+  local delay = eventChecks == 2 and "0.25" or "0.50"
+  local accepted = noctalia.runAsync("exec sleep " .. delay, function(result)
+    eventTimerPending = false
+    if result.exitCode ~= 0 then
+      eventChecks = 0 -- let the periodic poll take over
+    elseif generation ~= topologyGeneration or reading or writing then
+      scheduleEventCheck()
+    else
+      eventChecks -= 1
+      fetch(function(ok)
+        if ok and generation == topologyGeneration then
+          reconcile()
+        end
+        end, false, workspaceDirty)
+      -- A manual write can supersede this read and discard its callback.
+      scheduleEventCheck()
+    end
+  end)
+  if not accepted then
+    eventTimerPending = false
+    eventChecks = 0
+  end
+end
+
+local function requestEventCheck()
   topologyGeneration += 1
+  workspaceDirty = true
   for _, target in pairs(desired) do
     target.drift = 0
   end
-  fetch()
+  eventChecks = 2
+  scheduleEventCheck()
+end
+
+function onOutputsChanged()
+  snapshot = nil
+  requestEventCheck()
+end
+
+local function startEventListener()
+  -- Optional clients. Keep the normal poll if neither can open the socket.
+  if not noctalia.commandExists("socat") and not noctalia.commandExists("nc") then
+    return
+  end
+  noctalia.runStream([=[
+    [ -n "$XDG_RUNTIME_DIR" ] && [ -n "$HYPRLAND_INSTANCE_SIGNATURE" ] || exit 0
+    socket="$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock"
+    [ -S "$socket" ] || exit 0
+    if command -v socat >/dev/null 2>&1; then
+      exec socat -u "UNIX-CONNECT:$socket" STDOUT
+    fi
+    exec nc -d -U "$socket"
+  ]=], function(line)
+    local event = string.match(line, "^(%w+)>>")
+    if event == "monitoraddedv2" or event == "monitorremovedv2" then
+      onOutputsChanged()
+    elseif event == "configreloaded" then
+      requestEventCheck()
+    elseif event == "createworkspacev2" or event == "destroyworkspacev2" or event == "moveworkspacev2"
+        or event == "renameworkspace" then
+      workspaceDirty = true
+    end
+  end)
 end
 
 function onConfigChanged()
   local ms = noctalia.getConfig("poll_ms")
   if type(ms) == "number" then
+    pollMs = ms
     noctalia.setUpdateInterval(ms)
   end
 end
 
 function onIpc(event, payload)
   if event == "refresh" then
-    fetch()
+    workspaceDirty = true
+    fetch(nil, false, true)
   elseif event == "revert" then
     revert()
   elseif event == "move" then
@@ -575,7 +810,11 @@ function onIpc(event, payload)
 end
 
 function update()
-  fetch(nil, true)
+  workspaceElapsed += pollMs
+  if eventChecks == 0 then
+    fetch(nil, true, workspaceDirty or workspaceElapsed >= workspaceFallbackMs)
+  end
 end
 
-fetch()
+fetch(nil, false, true)
+startEventListener()

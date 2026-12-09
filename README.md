@@ -57,10 +57,26 @@ noctalia msg plugin nic/monitors:state all revert
   explicitly (omitting it leaves the output off).
 - After Apply or Apply all, the service verifies the result and remembers it in
   RAM until the service stops. If a matching display on the same connector
-  loses its settings, the service checks again on the next poll before trying
-  to restore them. It checks that the mode or mirror source is available and
-  tries at most twice per incident. Revert drops the remembered rules for the
-  outputs in its snapshot. **Copy Lua** is available for manual saving.
+  loses its settings, the service verifies the mismatch twice before restoring
+  it. It checks that the mode or mirror source is available and tries at most
+  twice per incident. Revert drops the remembered rules for the outputs in its
+  snapshot. **Copy Lua** is available for manual saving.
+- For faster checks after hotplug or a Hyprland config reload, the service
+  listens to the Hyprland event socket if `socat` or a compatible `nc` is
+  available. It reads monitor state after a short delay, then checks again
+  500 ms later. The regular poll detects changes that produce no event and
+  provides a fallback if the listener cannot connect or stops.
+  Workspace changes are grouped into the next monitor poll. The service also
+  refreshes workspaces on panel open and about every 16 seconds at the default
+  poll interval, so missed events do not leave stale workspace counts.
+- After the service repairs an extended display that was mirrored or disabled,
+  it moves back existing numbered workspaces last seen on that display. It
+  restores the previously visible workspace if it still exists and Hyprland
+  supports `set_workspace`. This runs once per repair. It does not recreate
+  deleted workspaces or save their placement to disk.
+- If automatic recovery stops after two attempts, check the panel before
+  clicking Apply again. The error detail distinguishes a failed command, a
+  failed verification read, a changed display identity, and a layout mismatch.
 - `hyprctl monitors all -j` is the source of modes/geometry; reported mode
   strings have any `Hz` suffix stripped before use in rules. `mirrorOf` is
   `"none"` or a monitor *id* string, resolved to a name via the `id` field.
