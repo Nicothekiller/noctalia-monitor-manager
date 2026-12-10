@@ -1,15 +1,8 @@
 # noctalia-monitor-manager
 
-Noctalia v5 plugin source: runtime monitor management for Hyprland.
-
-- **Phase 1 (done):** per-monitor mode, scale, position, enable/disable — applied
-  at runtime with `hyprctl eval 'hl.monitor({...})'`, never written to disk.
-- **Phase 2 (done):** move workspaces between monitors — drag workspace chips
-  onto another monitor column, or use the workspace/target selects + Move.
-  Move-only, no focus change (`hl.dsp.workspace.move`).
-- **Phase 3 (done):** mirror outputs — per-monitor Mirror select clones another
-  output (`hl.monitor({ output = "X", mirror = "Y" })`). Unmirror by selecting
-  Off, which sends `mirror = ""`.
+Noctalia v5 plugin for Hyprland monitor layouts and workspace moves. Apply and
+Revert affect the current session. **Save defaults** writes the current layout
+to a single Lua file after you have applied and checked it.
 
 ## Layout
 
@@ -17,7 +10,7 @@ Noctalia v5 plugin source: runtime monitor management for Hyprland.
 catalog.toml          source catalog (single plugin for now)
 monitors/             the plugin (id `nic/monitors`)
   plugin.toml
-  service.luau        polls hyprctl, owns snapshot/apply/revert/move
+  service.luau        handles display events, saved defaults, and workspace moves
   panel.luau          board panel (id `nic/monitors:board`)
   widget.luau         bar widget summary, click opens the board
   translations/en.json
@@ -41,6 +34,27 @@ noctalia msg panel-toggle nic/monitors:board
 
 `.luau` edits hot-reload; `plugin.toml` edits need a config reload.
 
+## Load saved defaults
+
+Put this in your `hyprland.lua`, or in its NixOS/Home Manager source:
+
+```lua
+local configHome = os.getenv("XDG_CONFIG_HOME")
+if not configHome or configHome == "" then
+  configHome = os.getenv("HOME") .. "/.config"
+end
+local loaded = pcall(dofile, configHome .. "/hypr/monitors-plugin.lua")
+if not loaded then
+  -- Put your fallback monitor rules here.
+end
+```
+
+Use this file as the only source of rules for managed outputs. Apply the
+layout in the panel, then click **Save defaults**. Unplugging a display does
+not change the file. Saved rules match connectors, so a different display on
+the same connector can inherit the saved settings. Hard disables are
+session-only. **Copy Lua** exports panel drafts.
+
 ## Test
 
 ```
@@ -55,20 +69,12 @@ noctalia msg plugin nic/monitors:state all revert
   Applies go through `hyprctl eval 'hl.monitor({...})'` because `hyprctl keyword`
   is rejected by non-legacy parsers. Re-enables always send `disabled = false`
   explicitly (omitting it leaves the output off).
-- After Apply or Apply all, the service verifies the result and remembers it in
-  RAM until the service stops. If a matching display on the same connector
-  loses its settings, the service verifies the mismatch twice before restoring
-  it. It checks that the mode or mirror source is available and tries at most
-  twice per incident. Revert drops the remembered rules for the outputs in its
-  snapshot. **Copy Lua** is available for manual saving.
-- For faster checks after hotplug or a Hyprland config reload, the service
-  listens to the Hyprland event socket if `socat` or a compatible `nc` is
-  available. It reads monitor state after a short delay, then checks again
-  500 ms later. The regular poll detects changes that produce no event and
-  provides a fallback if the listener cannot connect or stops.
-  Workspace changes are grouped into the next monitor poll. The service also
-  refreshes workspaces on panel open and about every 16 seconds at the default
-  poll interval, so missed events do not leave stale workspace counts.
+- The service reads monitors and workspaces in one batch at startup. Hotplug,
+  config reload and listener reconnect trigger short delayed checks. There is
+  no idle poll. Workspace events trigger grouped workspace reads.
+- The listener needs `socat` or compatible `nc`. Use Refresh if a change
+  produces no event. Automatic recovery checks display identity, mode and
+  mirror source before restoring saved or verified session rules.
 - After the service repairs an extended display that was mirrored or disabled,
   it moves back existing numbered workspaces last seen on that display. It
   restores the previously visible workspace if it still exists and Hyprland

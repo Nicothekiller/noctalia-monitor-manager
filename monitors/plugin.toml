@@ -1,22 +1,13 @@
 id = "nic/monitors"
 name = "Monitor Manager"
-version = "0.3.0"
+version = "0.4.0"
 plugin_api = 9
 author = "nic"
 license = "MIT"
 icon = "device-desktop"
-description = "Runtime monitor setup for Hyprland: mode, scale, position, enable and mirroring per output, plus moving workspaces between monitors."
+description = "Set and save Hyprland monitor layouts and move workspaces between displays."
 tags = ["monitor", "hyprland", "workspace", "utility"]
 dependencies = ["hyprctl"]
-
-[[setting]]
-key = "poll_ms"
-type = "int"
-label_key = "settings.poll_ms.label"
-description_key = "settings.poll_ms.description"
-default = 2000
-min = 500
-max = 10000
 
 [[setting]]
 key = "show_special"

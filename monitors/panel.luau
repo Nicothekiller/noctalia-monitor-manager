@@ -534,6 +534,7 @@ function render()
   }))
   table.insert(body, ui.row({ gap = 8 }, {
     ui.button({ text = noctalia.tr("apply_all"), variant = "primary", onClick = "applyAllFromBtn" }),
+    ui.button({ text = noctalia.tr("save_defaults"), onClick = "saveDefaultsFromBtn" }),
     ui.button({ text = noctalia.tr("copy_lua"), onClick = "copyLuaFromBtn" }),
   }))
 
@@ -552,6 +553,9 @@ function applyAllFromBtn()
   applyAll()
 end
 
+function saveDefaultsFromBtn()
+  sendCmd({ op = "save_defaults" })
+end
 function copyLuaFromBtn()
   copyLua()
 end
