@@ -28,7 +28,7 @@ local saved = {}
 local savedSeen = {}
 local lastMonitors = {}
 local lastWorkspaces = {}
-local snapshot = nil -- array of { name, snippet } or nil
+local snapshot = nil -- { rules, desired, savedSeen } or nil
 local desired = {} -- verified rules by connector, guarded by display identity
 
 local writing = false
@@ -60,8 +60,10 @@ local function publishMonitors()
     local target = desired[mon.name]
     if target and target.identity == mon.identity then
       mon.vrrMode = target.vrr
+      mon.positionPreset = target.positionPreset
     else
       mon.vrrMode = nil
+      mon.positionPreset = nil
     end
   end
   noctalia.state.set("monitors.list", lastMonitors)
@@ -150,17 +152,46 @@ local function sortedMonitorNames(byName)
   return names
 end
 
+local function cloneMap(tbl)
+  local out = {}
+  for k, v in pairs(tbl) do
+    out[k] = v
+  end
+  return out
+end
+
+local function cloneTarget(target)
+  local copy = cloneMap(target)
+  if type(target.workspaces) == "table" then
+    copy.workspaces = cloneMap(target.workspaces)
+  end
+  return copy
+end
+
+local function cloneDesired(src)
+  local out = {}
+  for name, target in pairs(src) do
+    out[name] = cloneTarget(target)
+  end
+  return out
+end
+
 local function takeSnapshot()
   if snapshot ~= nil then
     return
   end
-  snapshot = {}
+  local rules = {}
   for _, mon in ipairs(lastMonitors) do
     local snippet = codec.buildSnippetFromMonitor(mon, desired[mon.name])
     if snippet then
-      table.insert(snapshot, { name = mon.name, snippet = snippet })
+      table.insert(rules, { name = mon.name, snippet = snippet })
     end
   end
+  snapshot = {
+    rules = codec.orderRules(rules),
+    desired = cloneDesired(desired),
+    savedSeen = cloneMap(savedSeen),
+  }
 end
 
 local function cancelConfirm()
@@ -173,7 +204,7 @@ local function cancelConfirm()
 end
 
 local function scheduleConfirmTick(token)
-  noctalia.runAsync({ "sleep", "1" }, function(res)
+  local accepted = noctalia.runAsync({ "sleep", "1" }, function(res)
     if res.exitCode ~= 0 or confirmState == nil or confirmState.token ~= token then
       return
     end
@@ -195,6 +226,12 @@ local function scheduleConfirmTick(token)
       end
     end
   end)
+  if not accepted then
+    cancelConfirm()
+    if snapshot ~= nil and not writing then
+      revert(true)
+    end
+  end
 end
 
 local function startConfirmCountdown(label)
@@ -424,15 +461,21 @@ local function readSaved()
   return rules
 end
 
-local function rememberSaved()
+local function rememberSaved(force)
   local byName = monitorsByName()
   local updated = false
   for name, snippet in pairs(saved) do
-    if not savedSeen[name] then
+    if force or not savedSeen[name] then
       local target = codec.targetFor({ name = name, snippet = snippet }, byName)
       if target then
         savedSeen[name] = true
-        if not desired[name] then
+        local prev = desired[name]
+        if force or not prev then
+          if prev and prev.identity == target.identity and not prev.disabled and prev.mirror == nil
+              and not target.disabled and target.mirror == nil then
+            target.workspaces = prev.workspaces
+            target.activeWorkspace = prev.activeWorkspace
+          end
           desired[name] = target
           updated = true
         end
@@ -514,10 +557,13 @@ local function saveDefaults()
         return
       end
       local prior = desired[name]
-      local snippet = prior and prior.identity == mon.identity and codec.matches(prior, mon) and prior.snippet
+      if prior and prior.identity ~= mon.identity then
+        prior = nil
+      end
+      local snippet = prior and codec.matches(prior, mon) and prior.snippet
         or codec.buildSnippetFromMonitor(mon, prior)
-      local target = snippet and codec.targetFor({ name = name, snippet = snippet }, byName)
-      if not target or not codec.matches(target, mon) then
+      local parsed = snippet and codec.parseSnippet(snippet)
+      if not parsed or not codec.matchesSnippet(snippet, mon) then
         finish(false, noctalia.tr("err_config_format"))
         return
       end
@@ -528,7 +574,7 @@ local function saveDefaults()
       if not oldSource or byName[oldSource] or (prior and prior.snippet == snippet) then
         rules[name] = snippet
       end
-      if not target.mirror then
+      if not parsed.mirror then
         hasExtended = true
       end
     end
@@ -542,7 +588,7 @@ local function saveDefaults()
       return
     end
     saved, savedSeen = rules, {}
-    rememberSaved()
+    rememberSaved(true)
     finish(true)
     fetchWorkspaces()
   end)
@@ -807,13 +853,6 @@ local function applyManual(rules, label, warningMsg)
   local prevByName = monitorsByName()
   local hadSnapshot = snapshot ~= nil
   takeSnapshot()
-  local targets = {}
-  for i, rule in ipairs(rules) do
-    if type(rule.name) == "string" and type(rule.snippet) == "string" then
-      targets[i] = codec.targetFor(rule, prevByName)
-      desired[rule.name] = nil
-    end
-  end
   startWrite()
   applyRules(rules, function(ok, err, completed)
     if not hadSnapshot and completed == 0 then
@@ -826,9 +865,13 @@ local function applyManual(rules, label, warningMsg)
         local current = monitorsByName()
         for i = 1, completed do
           local rule = rules[i]
-          local target = targets[i]
+          local prevMon = prevByName[rule.name]
           local mon = current[rule.name]
-          if not target or not mon or mon.identity ~= target.identity or not codec.matches(target, mon) then
+          local prevTarget = desired[rule.name]
+          local target = codec.targetFor(rule, current)
+          local identityChanged = codec.identifiable(prevMon) and mon ~= nil and prevMon.identity ~= mon.identity
+          if not target or not mon or identityChanged or not codec.matches(target, mon) then
+            desired[rule.name] = nil
             table.insert(unverified, rule.name)
           else
             -- Lock in resolved mode for presets so a later fallback mode does
@@ -836,11 +879,20 @@ local function applyManual(rules, label, warningMsg)
             if not target.disabled and target.mirror == nil and target.width == nil then
               target.width, target.height, target.rate = mon.width, mon.height, mon.refreshRate
             end
+            if prevTarget and prevTarget.identity == target.identity and not prevTarget.disabled
+                and prevTarget.mirror == nil and not target.disabled and target.mirror == nil then
+              target.workspaces = prevTarget.workspaces
+              target.activeWorkspace = prevTarget.activeWorkspace
+            end
             desired[rule.name] = target
           end
         end
         publishMonitors()
         emitResync(collectResyncNames(rules, completed, prevByName))
+      else
+        for i = 1, completed do
+          desired[rules[i].name] = nil
+        end
       end
       if not ok then
         setStatus(noctalia.tr("status_apply_failed"))
@@ -872,21 +924,34 @@ revert = function(isAuto)
     return
   end
   cancelConfirm()
-  if snapshot == nil or #snapshot == 0 then
+  if snapshot == nil or #snapshot.rules == 0 then
     setStatus(noctalia.tr("status_nothing_to_revert"))
     return
   end
   local prevByName = monitorsByName()
-  local rules = snapshot
-  snapshot = nil
-  for _, rule in ipairs(rules) do
-    desired[rule.name] = nil
-  end
+  local snap = snapshot
+  local rules = snap.rules
   startWrite()
   applyRules(rules, function(ok, err, completed)
     fetch(function(readOk)
       writing = false
+      if ok then
+        snapshot = nil
+      end
       if readOk then
+        if ok then
+          local current = monitorsByName()
+          desired = {}
+          savedSeen = cloneMap(snap.savedSeen or {})
+          for name, target in pairs(snap.desired or {}) do
+            local mon = current[name]
+            if mon == nil or (mon.identity == target.identity and codec.matches(target, mon)) then
+              desired[name] = cloneTarget(target)
+            end
+          end
+          rememberSaved(false)
+          publishMonitors()
+        end
         emitResync(collectResyncNames(rules, completed, prevByName))
       end
       if ok then
@@ -935,9 +1000,11 @@ local function moveWorkspace(ws, monitor)
   end)
 end
 
-local function manualRefresh(resyncDrafts)
+local function manualRefresh(resyncDrafts, silent)
   if reading or writing then
-    setStatus(noctalia.tr("status_busy"))
+    if not silent then
+      setStatus(noctalia.tr("status_busy"))
+    end
     return
   end
   workspaceDirty = true
@@ -969,7 +1036,7 @@ noctalia.state.watch("monitors.cmd", function(cmd)
   elseif cmd.op == "move" then
     moveWorkspace(cmd.ws, cmd.monitor)
   elseif cmd.op == "refresh" then
-    manualRefresh(cmd.resync == true)
+    manualRefresh(cmd.resync == true, cmd.silent == true)
   end
 end)
 
@@ -1052,8 +1119,13 @@ local function requestEventCheck()
 end
 
 function onOutputsChanged()
-  snapshot = nil
-  cancelConfirm()
+  if writing then
+    workspaceDirty = true
+    return
+  end
+  if confirmState == nil then
+    snapshot = nil
+  end
   requestEventCheck()
 end
 
@@ -1123,7 +1195,7 @@ local rules, loadError = readSaved()
 if rules then
   saved = rules
 else
-  setError(noctalia.tr("err_save_defaults", { detail = loadError or "?" }))
+  setError(noctalia.tr("err_load_defaults", { detail = loadError or "?" }))
 end
 startEventListener()
 fetch(function(ok)

@@ -14,10 +14,14 @@ local TRANSFORM_KEYS = {
 }
 local VRR_KEYS = { "vrr_unset", "vrr_off", "vrr_on", "vrr_fullscreen", "vrr_fullscreen_video" }
 
-local showSpecial = noctalia.getConfig("show_special")
-if type(showSpecial) ~= "boolean" then
-  showSpecial = false
+local showSpecial = false
+
+local function refreshConfig()
+  local v = noctalia.getConfig("show_special")
+  showSpecial = type(v) == "boolean" and v or false
 end
+
+refreshConfig()
 
 local monitors = noctalia.state.get("monitors.list") or {}
 local workspaces = noctalia.state.get("monitors.workspaces") or {}
@@ -45,6 +49,25 @@ local function clearDependentMirrors(sourceName)
     if otherName ~= sourceName and otherDraft.mirror == sourceName then
       otherDraft.mirror = ""
     end
+  end
+end
+
+local function isValidMirrorTarget(targetName)
+  if type(targetName) ~= "string" or targetName == "" then
+    return false
+  end
+  local targetDraft = drafts[targetName]
+  return targetDraft ~= nil and targetDraft.enabled and (targetDraft.mirror or "") == ""
+end
+
+local function resetDraft(mon)
+  initDraft(mon)
+  local draft = drafts[mon.name]
+  if draft.mirror ~= "" and not isValidMirrorTarget(draft.mirror) then
+    draft.mirror = ""
+  end
+  if not draft.enabled or draft.mirror ~= "" then
+    clearDependentMirrors(mon.name)
   end
 end
 
@@ -437,7 +460,7 @@ local function monitorCard(mon)
       text = noctalia.tr("reset"),
       variant = "ghost",
       onClick = function()
-        initDraft(mon)
+        resetDraft(mon)
         render()
       end,
     }))
@@ -489,7 +512,7 @@ local function advancedCard(mon)
     cardHeader(mon, draft),
   }
 
-  local isMirrored = (draft.mirror or "") ~= ""
+  local isMirrored = isValidMirrorTarget(draft.mirror)
   if not draft.enabled or isMirrored then
     table.insert(children, ui.label({
       text = noctalia.tr("advanced_unavailable"),
@@ -527,7 +550,7 @@ local function advancedCard(mon)
       text = noctalia.tr("reset"),
       variant = "ghost",
       onClick = function()
-        initDraft(mon)
+        resetDraft(mon)
         render()
       end,
     }))
@@ -551,24 +574,21 @@ local function advancedCard(mon)
 end
 
 local function copyLua()
+  local snippets, skipped, err = codec.validateDrafts(monitors, drafts)
+  if err then
+    errMsg = noctalia.tr(err.key or "err_unsafe_rule")
+    render()
+    return
+  end
+  if #skipped > 0 then
+    errMsg = nil
+    statusMsg = noctalia.tr("warn_mirror_target", { target = table.concat(skipped, ", ") })
+    render()
+    return
+  end
   local lines = {}
-  for _, mon in ipairs(monitors) do
-    local draft = drafts[mon.name]
-    if draft ~= nil then
-      local snippet, errKey, target = codec.draftToSnippet(mon, draft, drafts)
-      if snippet ~= nil then
-        table.insert(lines, snippet)
-      elseif errKey == "warn_mirror_target" then
-        errMsg = nil
-        statusMsg = noctalia.tr("warn_mirror_target", { target = target or mon.name })
-        render()
-        return
-      elseif errKey ~= nil then
-        errMsg = noctalia.tr(errKey)
-        render()
-        return
-      end
-    end
+  for _, rule in ipairs(snippets) do
+    table.insert(lines, codec.configLine(rule.snippet))
   end
   if noctalia.copyToClipboard(table.concat(lines, "\n"), "text/plain") then
     errMsg = nil
@@ -659,7 +679,7 @@ end
 local function workspaceSection(body)
   local wsCols = {}
   for _, mon in ipairs(monitors) do
-    if not mon.disabled then
+    if not mon.disabled and (mon.mirroredFrom == nil or mon.mirroredFrom == "") then
       table.insert(wsCols, wsColumn(mon))
     end
   end
@@ -670,7 +690,7 @@ local function workspaceSection(body)
     table.insert(wsNames, w.name)
   end
   for _, mon in ipairs(monitors) do
-    if not mon.disabled then
+    if not mon.disabled and (mon.mirroredFrom == nil or mon.mirroredFrom == "") then
       table.insert(monNames, mon.name)
     end
   end
@@ -786,9 +806,10 @@ function render()
 end
 
 function onOpen(_context)
+  refreshConfig()
   syncDrafts()
   render()
-  sendCmd({ op = "refresh" })
+  sendCmd({ op = "refresh", silent = true })
 end
 
 function onClose()

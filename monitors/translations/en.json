@@ -74,6 +74,7 @@
   "status_nothing_to_revert": "Nothing to revert.",
   "status_saved": "Saved monitor defaults.",
   "err_save_busy": "Wait for the current monitor change before saving.",
+  "err_load_defaults": "Could not load monitor defaults: {detail}",
   "err_save_defaults": "Could not save monitor defaults: {detail}",
   "err_config_format": "Unsupported monitor rule or managed file format.",
   "err_save_disabled": "Enable all connected displays before saving. Disable is for this session only.",

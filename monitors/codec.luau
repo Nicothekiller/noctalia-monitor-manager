@@ -161,7 +161,7 @@ function codec.buildSnippet(spec)
     if not codec.outputNameSafe(mirror) or mirror == spec.output then
       return nil
     end
-    return string.format('hl.monitor({ output = "%s", mirror = "%s" })', spec.output, mirror)
+    return string.format('hl.monitor({ output = "%s", mirror = "%s", disabled = false })', spec.output, mirror)
   end
   local mode = spec.mode or "preferred"
   local pos = spec.position or "auto"
@@ -202,8 +202,16 @@ function codec.buildSnippetFromMonitor(mon, priorTarget)
     return codec.buildSnippet({ output = mon.name, mirror = mon.mirroredFrom })
   end
   local vrr = -1
-  if priorTarget and priorTarget.vrr ~= nil then
-    vrr = priorTarget.vrr
+  local sameIdentity = priorTarget ~= nil
+    and (priorTarget.identity == nil or priorTarget.identity == mon.identity)
+  if sameIdentity and priorTarget.vrr ~= nil then
+    local pv = priorTarget.vrr
+    local conflicts = (pv == 0 and mon.vrr == true) or (pv == 1 and mon.vrr ~= true)
+    if not conflicts then
+      vrr = pv
+    elseif mon.vrr == true then
+      vrr = 1
+    end
   elseif mon.vrr == true then
     vrr = 1
   end
@@ -259,14 +267,17 @@ function codec.parseSnippet(snippet)
   local mirrorVal = fields.mirror and string.match(fields.mirror, '^"([^"]*)"$')
   if mirrorVal ~= nil and mirrorVal ~= "" then
     for k in pairs(fields) do
-      if k ~= "output" and k ~= "mirror" then
+      if k ~= "output" and k ~= "mirror" and k ~= "disabled" then
         return nil
       end
+    end
+    if fields.disabled ~= nil and fields.disabled ~= "false" then
+      return nil
     end
     if not codec.outputNameSafe(mirrorVal) or mirrorVal == output then
       return nil
     end
-    return { output = output, mirror = mirrorVal }
+    return { output = output, disabled = false, mirror = mirrorVal }
   end
 
   if fields.disabled ~= "false" or mirrorVal ~= "" then
@@ -321,6 +332,26 @@ function codec.configLine(snippet)
   return snippet
 end
 
+function codec.orderRules(rules)
+  local plain, mirrors = {}, {}
+  for _, rule in ipairs(rules or {}) do
+    local parsed = type(rule) == "table" and codec.parseSnippet(rule.snippet) or nil
+    if parsed and parsed.mirror then
+      table.insert(mirrors, rule)
+    else
+      table.insert(plain, rule)
+    end
+  end
+  local ordered = {}
+  for _, rule in ipairs(plain) do
+    table.insert(ordered, rule)
+  end
+  for _, rule in ipairs(mirrors) do
+    table.insert(ordered, rule)
+  end
+  return ordered
+end
+
 function codec.targetFor(rule, byName)
   local mon = byName[rule.name]
   if not codec.identifiable(mon) then
@@ -330,10 +361,11 @@ function codec.targetFor(rule, byName)
   if not parsed or parsed.output ~= rule.name then
     return nil
   end
+  local canonical = codec.buildSnippet(parsed) or rule.snippet
   local target = {
     name = parsed.output,
     identity = mon.identity,
-    snippet = rule.snippet,
+    snippet = canonical,
     drift = 0,
     attempts = 0,
   }
@@ -357,6 +389,7 @@ function codec.targetFor(rule, byName)
   target.rate = tonumber(hz)
   target.x = tonumber(x)
   target.y = tonumber(y)
+  target.positionPreset = PRESET_SET[parsed.position] and parsed.position or "custom"
   target.scale = parsed.scale
   target.transform = parsed.transform
   target.vrr = parsed.vrr
@@ -399,6 +432,31 @@ function codec.matches(target, mon)
   return true
 end
 
+function codec.matchesSnippet(snippet, mon)
+  local parsed = codec.parseSnippet(snippet)
+  if not parsed or not mon or parsed.output ~= mon.name then
+    return false
+  end
+  if parsed.disabled then
+    return codec.matches({ disabled = true }, mon)
+  end
+  if parsed.mirror then
+    return codec.matches({ mirror = parsed.mirror }, mon)
+  end
+  local w, h, hz = string.match(parsed.mode, "^(%d+)x(%d+)@([%d%.]+)$")
+  local x, y = string.match(parsed.position, "^(%-?%d+)x(%-?%d+)$")
+  return codec.matches({
+    width = tonumber(w),
+    height = tonumber(h),
+    rate = tonumber(hz),
+    x = tonumber(x),
+    y = tonumber(y),
+    scale = parsed.scale,
+    transform = parsed.transform,
+    vrr = parsed.vrr,
+  }, mon)
+end
+
 -- Hyprland separates `--batch` JSON arrays with a blank line; avoid `%s+`
 -- because descriptions containing `] [` would split inside a JSON string.
 function codec.splitBatchJson(stdout)
@@ -410,11 +468,15 @@ end
 
 function codec.initDraft(mon)
   local opts = codec.modeOptions(mon)
-  local posIdx = 0
-  local cx, cy = "0", "0"
-  if (mon.x or 0) ~= 0 or (mon.y or 0) ~= 0 then
-    posIdx = 5
-    cx, cy = tostring(mon.x), tostring(mon.y)
+  local posIdx = 5
+  local cx, cy = tostring(mon.x or 0), tostring(mon.y or 0)
+  if type(mon.positionPreset) == "string" and PRESET_SET[mon.positionPreset] then
+    for i, preset in ipairs(codec.POS_PRESETS) do
+      if preset == mon.positionPreset then
+        posIdx = i - 1
+        break
+      end
+    end
   end
   local vrr = -1
   if mon.vrrMode ~= nil then
