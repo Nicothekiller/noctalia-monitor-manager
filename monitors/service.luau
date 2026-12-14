@@ -8,6 +8,7 @@
 --   monitors.status     last action result for the panel to display
 --   monitors.resync     { seq, names } after write-triggered reads
 --   monitors.confirm    { active, seconds, label } or nil during auto-revert window
+--   monitors.disableScaleChecks boolean from Hyprland debug:disable_scale_checks
 -- Consumes:
 --   monitors.cmd        apply | apply_all | confirm_layout | revert | save_defaults | move | refresh
 -- IPC (target `all`): refresh | revert | confirm | save-defaults | move "<wsId> <monitor>"
@@ -332,6 +333,10 @@ local function parseMonitorList(data)
           end
         end
       end
+      local vrrCapable = nil
+      if type(m.hardwareDetails) == "table" and type(m.hardwareDetails.vrrCapable) == "boolean" then
+        vrrCapable = m.hardwareDetails.vrrCapable
+      end
       table.insert(list, {
         name = m.name,
         identity = table.concat({ m.make or "", m.model or "", m.serial or "", m.description or "" }, "\n"),
@@ -348,6 +353,7 @@ local function parseMonitorList(data)
         scale = m.scale or 1,
         transform = m.transform or 0,
         vrr = m.vrr == true,
+        vrrCapable = vrrCapable,
         modes = modes,
         mirroredFrom = idToName[tostring(m.mirrorOf)],
         activeWorkspace = type(m.activeWorkspace) == "table" and m.activeWorkspace.id or nil,
@@ -355,6 +361,18 @@ local function parseMonitorList(data)
     end
   end
   return list
+end
+
+local function fetchScaleChecks()
+  runCommand({ "hyprctl", "getoption", "debug:disable_scale_checks", "-j" }, "hyprctl getoption", function(ok, outOrErr)
+    if not ok then
+      return
+    end
+    local data = noctalia.json.decode(outOrErr)
+    if type(data) == "table" then
+      noctalia.state.set("monitors.disableScaleChecks", data.bool == true or data.int == 1)
+    end
+  end)
 end
 
 local function fetch(done, refreshWorkspaces)
@@ -829,7 +847,7 @@ reconcile = function()
         elseif not mon or mon.identity ~= target.identity then
           detail = noctalia.tr("err_restore_output")
         else
-          detail = noctalia.tr("err_restore_mismatch")
+          detail = noctalia.tr("err_restore_mismatch", { detail = codec.describeMismatch(target, mon) or "?" })
         end
         setError(detail)
       end
@@ -861,6 +879,7 @@ local function applyManual(rules, label, warningMsg)
     fetch(function(readOk)
       writing = false
       local unverified = {}
+      local unverifiedDetails = {}
       if readOk then
         local current = monitorsByName()
         for i = 1, completed do
@@ -870,9 +889,21 @@ local function applyManual(rules, label, warningMsg)
           local prevTarget = desired[rule.name]
           local target = codec.targetFor(rule, current)
           local identityChanged = codec.identifiable(prevMon) and mon ~= nil and prevMon.identity ~= mon.identity
-          if not target or not mon or identityChanged or not codec.matches(target, mon) then
+          local mismatch = (target and mon) and codec.describeMismatch(target, mon) or nil
+          if not target or not mon or identityChanged or mismatch ~= nil then
             desired[rule.name] = nil
             table.insert(unverified, rule.name)
+            local reason
+            if not mon then
+              reason = "output missing"
+            elseif identityChanged then
+              reason = "display identity changed"
+            elseif not target then
+              reason = "missing display identity or invalid rule"
+            else
+              reason = mismatch
+            end
+            table.insert(unverifiedDetails, string.format("%s: %s", rule.name, reason))
           else
             -- Lock in resolved mode for presets so a later fallback mode does
             -- not silently become the new target.
@@ -901,6 +932,9 @@ local function applyManual(rules, label, warningMsg)
         setStatus(noctalia.tr("status_apply_unverified", {
           name = #unverified > 0 and table.concat(unverified, ", ") or label,
         }))
+        if #unverifiedDetails > 0 then
+          setError(noctalia.tr("err_verify_mismatch", { detail = table.concat(unverifiedDetails, "; ") }))
+        end
       elseif warningMsg and warningMsg ~= "" then
         setStatus(warningMsg)
       else
@@ -1154,7 +1188,10 @@ local function startEventListener()
     local event = string.match(line, "^(%w+)>>")
     if event == "monitoraddedv2" or event == "monitorremovedv2" then
       onOutputsChanged()
-    elseif event == "configreloaded" or line == "listenerRetry" then
+    elseif event == "configreloaded" then
+      fetchScaleChecks()
+      requestEventCheck()
+    elseif line == "listenerRetry" then
       requestEventCheck()
     elseif line == "listenerUnavailable" then
       setError(noctalia.tr("err_no_listener"))
@@ -1198,6 +1235,7 @@ else
   setError(noctalia.tr("err_load_defaults", { detail = loadError or "?" }))
 end
 startEventListener()
+fetchScaleChecks()
 fetch(function(ok)
   if ok then
     rememberSaved()

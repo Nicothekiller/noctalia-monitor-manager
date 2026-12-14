@@ -657,7 +657,10 @@ test("service recovery stops after two failed attempts and moveWorkspace clears 
   h.flushAsync(respondHypr)
 
   assertEq(h.state["monitors.status"], h.noctalia.tr("status_restore_failed", { name = "DP-1" }))
-  assertEq(h.state["monitors.error"], h.noctalia.tr("err_restore_mismatch"))
+  assertEq(
+    h.state["monitors.error"],
+    h.noctalia.tr("err_restore_mismatch", { detail = "mode (wanted 1920x1080@60.00, live 1280x720@60.00)" })
+  )
 
   -- Successful moveWorkspace should clear stale error
   h.noctalia.state.set("monitors.cmd", { op = "move", ws = "1", monitor = "DP-1" })
@@ -1064,7 +1067,7 @@ test("panel excludes mirrored monitors from workspaces, orders Copy Lua, resets 
     {
       name = "DP-1", make = "Dell", model = "U2723QE", description = "Dell U2723QE",
       focused = true, disabled = false, width = 3840, height = 2160, refreshRate = 60,
-      x = 0, y = 0, scale = 1.1500000000000001, transform = 0, vrr = false, modes = { "3840x2160@60.00" },
+      x = 0, y = 0, scale = 1.2000000000000002, transform = 0, vrr = false, modes = { "3840x2160@60.00" },
       mirroredFrom = nil,
     },
     {
@@ -1080,7 +1083,7 @@ test("panel excludes mirrored monitors from workspaces, orders Copy Lua, resets 
   }
 
   local w = h.startWidget()
-  assertTrue(string.find(w.tooltip or "", "s=1.15 (1 ws)", 1, true) ~= nil, "widget should format scale cleanly and exclude special ws when show_special=false")
+  assertTrue(string.find(w.tooltip or "", "s=1.2 (1 ws)", 1, true) ~= nil, "widget should format scale cleanly and exclude special ws when show_special=false")
   assertTrue(string.find(w.tooltip or "", "HDMI-A-1 (disabled)", 1, true) ~= nil, "widget should label disabled monitors cleanly")
 
   local p = h.startPanel()
@@ -1125,6 +1128,108 @@ test("panel excludes mirrored monitors from workspaces, orders Copy Lua, resets 
     return n.kind == "dragSource" and n.props and n.props.payload == "-98"
   end)
   assertTrue(specialChip ~= nil, "show_special config update should take effect on panel open")
+end)
+
+test("scale pre-validation, vrrCapable gating, and mismatch reason reporting", function()
+  local h = makeMockHarness()
+  local codec = h.loadCodec()
+
+  -- 1366x768 only divides cleanly by 0.5, 1, 2 in 0.05 steps
+  assertEq(codec.validScaleForResolution(1366, 768, 1), true)
+  assertEq(codec.validScaleForResolution(1366, 768, 2), true)
+  assertEq(codec.validScaleForResolution(1366, 768, 1.25), false)
+  assertEq(codec.validScaleForResolution(1366, 768, 1.5), false)
+  assertEq(codec.validScaleForResolution(1920, 1080, 1.25), true)
+  assertEq(codec.validScaleForResolution(1920, 1080, 1.5), true)
+  assertEq(codec.validScaleForResolution(1920, 1080, 1.15), false)
+
+  local edp = {
+    name = "eDP-1", make = "AUO", model = "0x5B94", description = "AUO 0x5B94",
+    focused = true, disabled = false, width = 1366, height = 768, refreshRate = 60.01,
+    x = 0, y = 0, scale = 1, transform = 0, vrr = false, vrrCapable = false,
+    modes = { "1366x768@60.01" }, mirroredFrom = nil,
+  }
+  local badDraft = {
+    enabled = true, mirror = "", modeIdx = 3, scale = 1.25, posIdx = 5,
+    customX = "0", customY = "0", transform = 0, vrr = -1,
+  }
+  local snip, errKey, detail = codec.draftToSnippet(edp, badDraft, { ["eDP-1"] = badDraft }, { disableScaleChecks = false })
+  assertEq(snip, nil)
+  assertEq(errKey, "err_invalid_scale")
+  assertEq(detail.valid, "0.5, 1, 2")
+
+  -- Allowed when disableScaleChecks = true, and omits vrr when vrrCapable = false
+  local allowedSnip, allowedErr = codec.draftToSnippet(edp, badDraft, { ["eDP-1"] = badDraft }, { disableScaleChecks = true })
+  assertEq(allowedErr, nil)
+  assertTrue(allowedSnip ~= nil and string.find(allowedSnip, "scale = 1.25", 1, true) ~= nil)
+  assertTrue(string.find(allowedSnip, "vrr =", 1, true) == nil, "vrr should be omitted for vrrCapable=false monitor")
+
+  -- Panel hides VRR dropdown for vrrCapable=false and warns on invalid scale
+  h.state["monitors.list"] = { edp }
+  h.state["monitors.workspaces"] = {}
+  local p = h.startPanel()
+  p.onOpen()
+  local advBtn = findNode(h.getLastTree(), function(n)
+    return n.kind == "button" and n.props and n.props.text == h.noctalia.tr("tab_advanced")
+  end)
+  advBtn.props.onClick()
+  local vrrUnsupported = findNode(h.getLastTree(), function(n)
+    return n.kind == "label" and n.props and n.props.text == h.noctalia.tr("vrr_unsupported")
+  end)
+  assertTrue(vrrUnsupported ~= nil, "Advanced tab should show vrr_unsupported label when vrrCapable is false")
+  local vrrSelect = findNode(h.getLastTree(), function(n)
+    return n.kind == "select" and n.props and n.props.options and n.props.options[1] == h.noctalia.tr("vrr_unset")
+  end)
+  assertEq(vrrSelect, nil, "VRR select dropdown should be hidden when vrrCapable is false")
+
+  -- Service surfaces exact mismatch reason on unverified apply and reads disable_scale_checks
+  local liveMonitors = {
+    makeMonitor({
+      id = 0, name = "eDP-1", width = 1366, height = 768, refreshRate = 60.01,
+      scale = 1, x = 0, y = 0, availableModes = { "1366x768@60.01Hz" },
+      hardwareDetails = { vrrCapable = false },
+    }),
+  }
+  local h2 = makeMockHarness()
+  h2.startService()
+  local function respondHypr(argv)
+    if argv[1] == "hyprctl" and argv[2] == "getoption" then
+      return { exitCode = 0, stdout = '{"option":"debug:disable_scale_checks","bool":true,"set":true}' }
+    elseif argv[1] == "hyprctl" and argv[2] == "--batch" then
+      return { exitCode = 0, stdout = h2.noctalia.json.encode(liveMonitors) .. "\n\n[]" }
+    elseif argv[1] == "hyprctl" and argv[2] == "monitors" then
+      return { exitCode = 0, stdout = h2.noctalia.json.encode(liveMonitors) }
+    elseif argv[1] == "hyprctl" and argv[2] == "workspaces" then
+      return { exitCode = 0, stdout = "[]" }
+    elseif argv[1] == "hyprctl" and argv[2] == "eval" then
+      -- Simulate Hyprland snapping scale 1.25 back to 1
+      return { exitCode = 0, stdout = "ok" }
+    elseif argv[1] == "sleep" then
+      return { exitCode = 0, stdout = "" }
+    end
+    return { exitCode = 1, stderr = "unexpected" }
+  end
+  h2.flushAsync(respondHypr)
+  assertEq(h2.state["monitors.disableScaleChecks"], true)
+  assertEq(h2.state["monitors.list"][1].vrrCapable, false)
+
+  h2.noctalia.state.set("monitors.cmd", {
+    op = "apply",
+    name = "eDP-1",
+    snippet = 'hl.monitor({ output = "eDP-1", mode = "1366x768@60.01", position = "0x0", scale = 1.25, mirror = "", disabled = false, transform = 0 })',
+  })
+  while #h2.asyncQueue > 0 do
+    if h2.asyncQueue[1].argv[1] == "sleep" then
+      break
+    end
+    local item = h2.popAsync()
+    item.cb(respondHypr(item.argv))
+  end
+  assertEq(h2.state["monitors.status"], h2.noctalia.tr("status_apply_unverified", { name = "eDP-1" }))
+  assertTrue(
+    string.find(h2.state["monitors.error"] or "", "eDP-1: scale (wanted 1.25, live 1)", 1, true) ~= nil,
+    "unverified apply should surface exact scale mismatch detail"
+  )
 end)
 
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))

@@ -49,6 +49,48 @@ function codec.formatScale(v)
   return s
 end
 
+function codec.validScaleForResolution(width, height, scale)
+  local s = codec.roundScale(scale)
+  if s <= 0 then
+    return false
+  end
+  local w = tonumber(width)
+  local h = tonumber(height)
+  if w == nil or h == nil or w <= 0 or h <= 0 then
+    return true
+  end
+  local sw = w / s
+  local sh = h / s
+  return math.abs(sw - math.floor(sw + 0.5)) < 1e-3
+    and math.abs(sh - math.floor(sh + 0.5)) < 1e-3
+end
+
+function codec.validScalesForResolution(width, height)
+  local out = {}
+  for step = 50, 300, 5 do
+    local s = step / 100
+    if codec.validScaleForResolution(width, height, s) then
+      table.insert(out, codec.formatScale(s))
+    end
+  end
+  return out
+end
+
+function codec.draftModeDimensions(mon, draft)
+  local w, h = tonumber(mon and mon.width) or 0, tonumber(mon and mon.height) or 0
+  if draft then
+    local opts = codec.modeOptions(mon)
+    local mode = opts[(draft.modeIdx or 0) + 1]
+    if type(mode) == "string" then
+      local mw, mh = string.match(mode, "^(%d+)x(%d+)@")
+      if mw and mh then
+        w, h = tonumber(mw) or w, tonumber(mh) or h
+      end
+    end
+  end
+  return w, h
+end
+
 function codec.modeOptions(mon)
   local opts = { "preferred", "highres", "highrr" }
   for _, m in ipairs((mon and mon.modes) or {}) do
@@ -201,19 +243,22 @@ function codec.buildSnippetFromMonitor(mon, priorTarget)
   if mon.mirroredFrom ~= nil and mon.mirroredFrom ~= "" then
     return codec.buildSnippet({ output = mon.name, mirror = mon.mirroredFrom })
   end
-  local vrr = -1
-  local sameIdentity = priorTarget ~= nil
-    and (priorTarget.identity == nil or priorTarget.identity == mon.identity)
-  if sameIdentity and priorTarget.vrr ~= nil then
-    local pv = priorTarget.vrr
-    local conflicts = (pv == 0 and mon.vrr == true) or (pv == 1 and mon.vrr ~= true)
-    if not conflicts then
-      vrr = pv
+  local vrr = nil
+  if mon.vrrCapable ~= false then
+    vrr = -1
+    local sameIdentity = priorTarget ~= nil
+      and (priorTarget.identity == nil or priorTarget.identity == mon.identity)
+    if sameIdentity and priorTarget.vrr ~= nil then
+      local pv = priorTarget.vrr
+      local conflicts = (pv == 0 and mon.vrr == true) or (pv == 1 and mon.vrr ~= true)
+      if not conflicts then
+        vrr = pv
+      elseif mon.vrr == true then
+        vrr = 1
+      end
     elseif mon.vrr == true then
       vrr = 1
     end
-  elseif mon.vrr == true then
-    vrr = 1
   end
   return codec.buildSnippet({
     output = mon.name,
@@ -396,40 +441,72 @@ function codec.targetFor(rule, byName)
   return target
 end
 
-function codec.matches(target, mon)
+function codec.describeMismatch(target, mon)
   if target.disabled then
-    return mon.disabled == true
+    if mon.disabled == true then
+      return nil
+    end
+    return "disabled (wanted true, live false)"
   end
-  if mon.disabled or mon.mirroredFrom ~= target.mirror then
-    return false
+  if mon.disabled then
+    return "disabled (wanted false, live true)"
+  end
+  if mon.mirroredFrom ~= target.mirror then
+    return string.format("mirror (wanted %s, live %s)", target.mirror or "none", mon.mirroredFrom or "none")
   end
   if target.mirror ~= nil then
-    return true
+    return nil
   end
   if not ((mon.width or 0) > 0 and (mon.height or 0) > 0 and (mon.refreshRate or 0) > 0) then
-    return false
+    return "mode (no active mode)"
   end
+  local reasons = {}
   if target.width ~= nil and (mon.width ~= target.width or mon.height ~= target.height
       or math.abs(mon.refreshRate - target.rate) >= 0.5) then
-    return false
+    table.insert(reasons, string.format(
+      "mode (wanted %dx%d@%.2f, live %dx%d@%.2f)",
+      target.width,
+      target.height,
+      target.rate or 0,
+      mon.width or 0,
+      mon.height or 0,
+      mon.refreshRate or 0
+    ))
   end
   if math.abs((mon.scale or 1) - target.scale) >= 0.005 then
-    return false
+    table.insert(reasons, string.format(
+      "scale (wanted %s, live %s)",
+      codec.formatScale(target.scale),
+      codec.formatScale(mon.scale or 1)
+    ))
   end
   if target.x ~= nil and (mon.x ~= target.x or mon.y ~= target.y) then
-    return false
+    table.insert(reasons, string.format(
+      "position (wanted %dx%d, live %dx%d)",
+      target.x,
+      target.y,
+      mon.x or 0,
+      mon.y or 0
+    ))
   end
   if target.transform ~= nil and (mon.transform or 0) ~= target.transform then
-    return false
+    table.insert(reasons, string.format("transform (wanted %d, live %d)", target.transform, mon.transform or 0))
   end
   -- hyprctl reports runtime active VRR state (boolean), so mode 2/3
   -- (fullscreen-only) appears false on the desktop and cannot be refuted here.
   if target.vrr == 0 and mon.vrr == true then
-    return false
+    table.insert(reasons, "vrr (wanted off, live on)")
   elseif target.vrr == 1 and mon.vrr ~= true then
-    return false
+    table.insert(reasons, "vrr (wanted on, live off)")
   end
-  return true
+  if #reasons > 0 then
+    return table.concat(reasons, ", ")
+  end
+  return nil
+end
+
+function codec.matches(target, mon)
+  return codec.describeMismatch(target, mon) == nil
 end
 
 function codec.matchesSnippet(snippet, mon)
@@ -512,9 +589,10 @@ function codec.draftDiffers(mon, draft)
     or (draft.vrr or -1) ~= base.vrr
 end
 
--- Build a single monitor's rule spec from draft, checking custom position syntax
--- and mirror target validity against `draftsByName` (intended post-apply state).
-function codec.draftToSnippet(mon, draft, draftsByName)
+-- Build a single monitor's rule spec from draft, checking custom position syntax,
+-- scale divisibility (unless disabled), and mirror target validity against
+-- `draftsByName` (intended post-apply state).
+function codec.draftToSnippet(mon, draft, draftsByName, opts)
   if not codec.outputNameSafe(mon.name) then
     return nil, "err_bad_name"
   end
@@ -533,8 +611,8 @@ function codec.draftToSnippet(mon, draft, draftsByName)
     return codec.buildSnippet({ output = mon.name, mirror = mirror }), nil
   end
 
-  local opts = codec.modeOptions(mon)
-  local mode = opts[(draft.modeIdx or 0) + 1] or "preferred"
+  local modeOpts = codec.modeOptions(mon)
+  local mode = modeOpts[(draft.modeIdx or 0) + 1] or "preferred"
   local pos = codec.POS_PRESETS[(draft.posIdx or 0) + 1] or "auto"
   if pos == "custom" then
     local x = codec.parseInteger(draft.customX)
@@ -545,13 +623,32 @@ function codec.draftToSnippet(mon, draft, draftsByName)
     pos = string.format("%dx%d", x, y)
   end
 
+  local scale = codec.roundScale(draft.scale)
+  if not (opts and opts.disableScaleChecks) then
+    local mw, mh = codec.draftModeDimensions(mon, draft)
+    if not codec.validScaleForResolution(mw, mh, scale) then
+      local valid = codec.validScalesForResolution(mw, mh)
+      return nil, "err_invalid_scale", {
+        name = mon.name,
+        scale = codec.formatScale(scale),
+        width = tostring(mw),
+        height = tostring(mh),
+        valid = #valid > 0 and table.concat(valid, ", ") or "1",
+      }
+    end
+  end
+
+  local vrr = draft.vrr
+  if mon.vrrCapable == false then
+    vrr = nil
+  end
   local snippet = codec.buildSnippet({
     output = mon.name,
     mode = mode,
     position = pos,
-    scale = codec.roundScale(draft.scale),
+    scale = scale,
     transform = draft.transform or 0,
-    vrr = draft.vrr,
+    vrr = vrr,
   })
   if not snippet then
     return nil, "err_unsafe_rule"
@@ -560,19 +657,19 @@ function codec.draftToSnippet(mon, draft, draftsByName)
 end
 
 -- Build ordered { plain..., mirrors... } list for apply_all.
--- Returns snippets, warnings (array of { key, args }), error (or nil).
-function codec.validateDrafts(monitors, drafts)
+-- Returns snippets, warnings (array of target names), error (or nil).
+function codec.validateDrafts(monitors, drafts, opts)
   local plain, mirrors = {}, {}
   local skippedMirrors = {}
   for _, mon in ipairs(monitors) do
     local draft = drafts[mon.name]
     if draft ~= nil then
-      local snippet, errKey, target = codec.draftToSnippet(mon, draft, drafts)
+      local snippet, errKey, detail = codec.draftToSnippet(mon, draft, drafts, opts)
       if snippet == nil then
         if errKey == "warn_mirror_target" then
-          table.insert(skippedMirrors, target or mon.name)
+          table.insert(skippedMirrors, detail or mon.name)
         else
-          return nil, skippedMirrors, { key = errKey, name = mon.name }
+          return nil, skippedMirrors, { key = errKey, name = mon.name, detail = detail }
         end
       elseif draft.enabled and (draft.mirror or "") ~= "" then
         table.insert(mirrors, { name = mon.name, snippet = snippet })

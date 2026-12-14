@@ -28,6 +28,7 @@ local workspaces = noctalia.state.get("monitors.workspaces") or {}
 local errMsg = noctalia.state.get("monitors.error")
 local statusMsg = noctalia.state.get("monitors.status") or noctalia.tr("status_idle")
 local confirmState = noctalia.state.get("monitors.confirm")
+local disableScaleChecks = noctalia.state.get("monitors.disableScaleChecks") == true
 
 local drafts = {}
 local snapTargetIdx = {}
@@ -124,17 +125,7 @@ local function currentModeString(mon)
 end
 
 local function draftDimensions(mon, draft)
-  local w, h = mon.width or 0, mon.height or 0
-  if draft then
-    local opts = codec.modeOptions(mon)
-    local mode = opts[(draft.modeIdx or 0) + 1]
-    if type(mode) == "string" then
-      local mw, mh = string.match(mode, "^(%d+)x(%d+)@")
-      if mw and mh then
-        w, h = tonumber(mw) or w, tonumber(mh) or h
-      end
-    end
-  end
+  local w, h = codec.draftModeDimensions(mon, draft)
   return codec.logicalSize({
     width = w,
     height = h,
@@ -174,18 +165,27 @@ local function snapPosition(mon, other, side)
   draft.customY = tostring(y)
 end
 
+local function formatValidationError(errKey, detail)
+  if type(detail) == "table" then
+    return noctalia.tr(errKey or "err_unsafe_rule", detail)
+  end
+  return noctalia.tr(errKey or "err_unsafe_rule")
+end
+
 local function applySingleCard(mon)
   local draft = drafts[mon.name]
   if not draft then
     return
   end
-  local snippet, errKey, target = codec.draftToSnippet(mon, draft, liveTargetStates())
+  local snippet, errKey, detail = codec.draftToSnippet(mon, draft, liveTargetStates(), {
+    disableScaleChecks = disableScaleChecks,
+  })
   if snippet == nil then
     if errKey == "warn_mirror_target" then
       errMsg = nil
-      statusMsg = noctalia.tr("warn_mirror_target", { target = target or mon.name })
+      statusMsg = noctalia.tr("warn_mirror_target", { target = detail or mon.name })
     else
-      errMsg = noctalia.tr(errKey or "err_unsafe_rule")
+      errMsg = formatValidationError(errKey, detail)
     end
     render()
     return
@@ -427,6 +427,22 @@ local function monitorCard(mon)
         render()
       end,
     }))
+    if not disableScaleChecks then
+      local mw, mh = codec.draftModeDimensions(mon, draft)
+      if not codec.validScaleForResolution(mw, mh, draft.scale) then
+        local valid = codec.validScalesForResolution(mw, mh)
+        table.insert(cardChildren, ui.label({
+          text = noctalia.tr("warn_invalid_scale", {
+            scale = codec.formatScale(draft.scale),
+            width = tostring(mw),
+            height = tostring(mh),
+            valid = #valid > 0 and table.concat(valid, ", ") or "1",
+          }),
+          fontSize = 11,
+          color = "error",
+        }))
+      end
+    end
     table.insert(cardChildren, ui.label({ text = noctalia.tr("position"), fontSize = 12, color = "on_surface_variant" }))
     table.insert(cardChildren, ui.select({
       options = posOpts,
@@ -531,15 +547,23 @@ local function advancedCard(mon)
       end,
     }))
     table.insert(children, ui.label({ text = noctalia.tr("vrr"), fontSize = 12, color = "on_surface_variant" }))
-    table.insert(children, ui.select({
-      options = vrrOpts,
-      selectedIndex = vrrIdx,
-      onChange = function(idx)
-        local i = (tonumber(idx) or 0) + 1
-        drafts[name].vrr = codec.VRR_VALUES[i] or -1
-        render()
-      end,
-    }))
+    if mon.vrrCapable == false then
+      table.insert(children, ui.label({
+        text = noctalia.tr("vrr_unsupported"),
+        fontSize = 12,
+        color = "on_surface_variant",
+      }))
+    else
+      table.insert(children, ui.select({
+        options = vrrOpts,
+        selectedIndex = vrrIdx,
+        onChange = function(idx)
+          local i = (tonumber(idx) or 0) + 1
+          drafts[name].vrr = codec.VRR_VALUES[i] or -1
+          render()
+        end,
+      }))
+    end
   end
 
   local actionRow = {
@@ -574,9 +598,11 @@ local function advancedCard(mon)
 end
 
 local function copyLua()
-  local snippets, skipped, err = codec.validateDrafts(monitors, drafts)
+  local snippets, skipped, err = codec.validateDrafts(monitors, drafts, {
+    disableScaleChecks = disableScaleChecks,
+  })
   if err then
-    errMsg = noctalia.tr(err.key or "err_unsafe_rule")
+    errMsg = formatValidationError(err.key, err.detail)
     render()
     return
   end
@@ -600,9 +626,11 @@ local function copyLua()
 end
 
 local function applyAll()
-  local snippets, skipped, err = codec.validateDrafts(monitors, drafts)
+  local snippets, skipped, err = codec.validateDrafts(monitors, drafts, {
+    disableScaleChecks = disableScaleChecks,
+  })
   if err then
-    errMsg = noctalia.tr(err.key or "err_unsafe_rule")
+    errMsg = formatValidationError(err.key, err.detail)
     render()
     return
   end
@@ -865,5 +893,10 @@ end)
 
 noctalia.state.watch("monitors.confirm", function(value)
   confirmState = value
+  render()
+end)
+
+noctalia.state.watch("monitors.disableScaleChecks", function(value)
+  disableScaleChecks = value == true
   render()
 end)
