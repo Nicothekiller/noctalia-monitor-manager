@@ -8,9 +8,10 @@ local errMsg = noctalia.state.get("monitors.error")
 
 local function render()
   if #monitors == 0 then
+    local hasError = errMsg ~= nil and errMsg ~= ""
     barWidget.setGlyph("device-desktop")
-    barWidget.setText(errMsg and "!" or "…")
-    barWidget.setTooltip(errMsg and noctalia.tr("widget_error", { detail = errMsg }) or noctalia.tr("title"))
+    barWidget.setText(hasError and "!" or "…")
+    barWidget.setTooltip(hasError and noctalia.tr("widget_error", { detail = errMsg }) or noctalia.tr("title"))
     return
   end
   local parts = {}

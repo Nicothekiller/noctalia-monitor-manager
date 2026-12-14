@@ -55,6 +55,52 @@ local function setError(msg)
   noctalia.state.set("monitors.error", msg)
 end
 
+local function publishMonitors()
+  for _, mon in ipairs(lastMonitors) do
+    local target = desired[mon.name]
+    if target and target.identity == mon.identity then
+      mon.vrrMode = target.vrr
+    else
+      mon.vrrMode = nil
+    end
+  end
+  noctalia.state.set("monitors.list", lastMonitors)
+end
+
+local function monitorChanged(prev, cur)
+  if not prev then
+    return true
+  end
+  return prev.x ~= cur.x
+    or prev.y ~= cur.y
+    or prev.width ~= cur.width
+    or prev.height ~= cur.height
+    or math.abs((prev.refreshRate or 0) - (cur.refreshRate or 0)) >= 0.5
+    or math.abs((prev.scale or 1) - (cur.scale or 1)) >= 0.005
+    or (prev.transform or 0) ~= (cur.transform or 0)
+    or prev.disabled ~= cur.disabled
+    or prev.mirroredFrom ~= cur.mirroredFrom
+end
+
+local function collectResyncNames(rules, completed, prevByName)
+  local names = {}
+  local seen = {}
+  for i = 1, completed do
+    local name = rules[i].name
+    if not seen[name] then
+      seen[name] = true
+      table.insert(names, name)
+    end
+  end
+  for _, mon in ipairs(lastMonitors) do
+    if not seen[mon.name] and monitorChanged(prevByName[mon.name], mon) then
+      seen[mon.name] = true
+      table.insert(names, mon.name)
+    end
+  end
+  return names
+end
+
 local function emitResync(names)
   resyncSeq += 1
   noctalia.state.set("monitors.resync", { seq = resyncSeq, names = names })
@@ -316,7 +362,7 @@ local function fetch(done, refreshWorkspaces)
       return
     end
     lastMonitors = parseMonitorList(data)
-    noctalia.state.set("monitors.list", lastMonitors)
+    publishMonitors()
     finish(true)
     if workspaceJson and not writing and generation == readGeneration and topology == topologyGeneration
         and workspaceRead == workspaceGeneration then
@@ -380,6 +426,7 @@ end
 
 local function rememberSaved()
   local byName = monitorsByName()
+  local updated = false
   for name, snippet in pairs(saved) do
     if not savedSeen[name] then
       local target = codec.targetFor({ name = name, snippet = snippet }, byName)
@@ -387,9 +434,13 @@ local function rememberSaved()
         savedSeen[name] = true
         if not desired[name] then
           desired[name] = target
+          updated = true
         end
       end
     end
+  end
+  if updated then
+    publishMonitors()
   end
 end
 
@@ -433,11 +484,11 @@ local function saveDefaults()
     setError(noctalia.tr("err_save_busy"))
     return
   end
-  cancelConfirm()
   writing = true
   local function finish(ok, err)
     writing = false
     if ok then
+      cancelConfirm()
       setError(nil)
       setStatus(noctalia.tr("status_saved"))
     else
@@ -753,17 +804,17 @@ local function applyManual(rules, label, warningMsg)
     return
   end
   cancelConfirm()
-  local byName = monitorsByName()
+  local prevByName = monitorsByName()
+  local hadSnapshot = snapshot ~= nil
+  takeSnapshot()
   local targets = {}
   for i, rule in ipairs(rules) do
     if type(rule.name) == "string" and type(rule.snippet) == "string" then
-      targets[i] = codec.targetFor(rule, byName)
+      targets[i] = codec.targetFor(rule, prevByName)
       desired[rule.name] = nil
     end
   end
   startWrite()
-  local hadSnapshot = snapshot ~= nil
-  takeSnapshot()
   applyRules(rules, function(ok, err, completed)
     if not hadSnapshot and completed == 0 then
       snapshot = nil
@@ -773,12 +824,10 @@ local function applyManual(rules, label, warningMsg)
       local unverified = {}
       if readOk then
         local current = monitorsByName()
-        local names = {}
         for i = 1, completed do
           local rule = rules[i]
           local target = targets[i]
           local mon = current[rule.name]
-          table.insert(names, rule.name)
           if not target or not mon or mon.identity ~= target.identity or not codec.matches(target, mon) then
             table.insert(unverified, rule.name)
           else
@@ -790,7 +839,8 @@ local function applyManual(rules, label, warningMsg)
             desired[rule.name] = target
           end
         end
-        emitResync(names)
+        publishMonitors()
+        emitResync(collectResyncNames(rules, completed, prevByName))
       end
       if not ok then
         setStatus(noctalia.tr("status_apply_failed"))
@@ -826,6 +876,7 @@ revert = function(isAuto)
     setStatus(noctalia.tr("status_nothing_to_revert"))
     return
   end
+  local prevByName = monitorsByName()
   local rules = snapshot
   snapshot = nil
   for _, rule in ipairs(rules) do
@@ -836,11 +887,7 @@ revert = function(isAuto)
     fetch(function(readOk)
       writing = false
       if readOk then
-        local names = {}
-        for i = 1, completed do
-          table.insert(names, rules[i].name)
-        end
-        emitResync(names)
+        emitResync(collectResyncNames(rules, completed, prevByName))
       end
       if ok then
         setStatus(noctalia.tr(isAuto and "status_auto_reverted" or "status_reverted"))
@@ -888,14 +935,18 @@ local function moveWorkspace(ws, monitor)
   end)
 end
 
-local function manualRefresh()
+local function manualRefresh(resyncDrafts)
   if reading or writing then
+    setStatus(noctalia.tr("status_busy"))
     return
   end
   workspaceDirty = true
   fetch(function(ok)
     if ok then
       setError(nil)
+      if resyncDrafts then
+        emitResync(sortedMonitorNames(monitorsByName()))
+      end
     end
   end, true)
 end
@@ -918,7 +969,7 @@ noctalia.state.watch("monitors.cmd", function(cmd)
   elseif cmd.op == "move" then
     moveWorkspace(cmd.ws, cmd.monitor)
   elseif cmd.op == "refresh" then
-    manualRefresh()
+    manualRefresh(cmd.resync == true)
   end
 end)
 

@@ -1,6 +1,6 @@
 id = "nic/monitors"
 name = "Monitor Manager"
-version = "0.5.0"
+version = "0.5.1"
 plugin_api = 24
 author = "nic"
 license = "MIT"

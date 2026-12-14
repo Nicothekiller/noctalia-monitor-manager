@@ -184,9 +184,9 @@ function codec.buildSnippet(spec)
     end
     table.insert(parts, string.format("transform = %d", tr))
   end
-  if spec.vrr ~= nil and spec.vrr ~= -1 then
+  if spec.vrr ~= nil then
     local vrr = tonumber(spec.vrr)
-    if not validIntRange(vrr, 0, 3) then
+    if not validIntRange(vrr, -1, 3) then
       return nil
     end
     table.insert(parts, string.format("vrr = %d", vrr))
@@ -201,7 +201,7 @@ function codec.buildSnippetFromMonitor(mon, priorTarget)
   if mon.mirroredFrom ~= nil and mon.mirroredFrom ~= "" then
     return codec.buildSnippet({ output = mon.name, mirror = mon.mirroredFrom })
   end
-  local vrr = nil
+  local vrr = -1
   if priorTarget and priorTarget.vrr ~= nil then
     vrr = priorTarget.vrr
   elseif mon.vrr == true then
@@ -290,7 +290,7 @@ function codec.parseSnippet(snippet)
   local vrr = nil
   if fields.vrr ~= nil then
     vrr = tonumber(fields.vrr)
-    if not validIntRange(vrr, 0, 3) then
+    if not validIntRange(vrr, -1, 3) then
       return nil
     end
   end
@@ -416,6 +416,12 @@ function codec.initDraft(mon)
     posIdx = 5
     cx, cy = tostring(mon.x), tostring(mon.y)
   end
+  local vrr = -1
+  if mon.vrrMode ~= nil then
+    vrr = mon.vrrMode
+  elseif mon.vrr == true then
+    vrr = 1
+  end
   return {
     modeIdx = codec.resolveModeIndex(mon, opts),
     scale = codec.roundScale(mon.scale or 1),
@@ -425,7 +431,7 @@ function codec.initDraft(mon)
     enabled = not mon.disabled,
     mirror = mon.mirroredFrom or "",
     transform = mon.transform or 0,
-    vrr = mon.vrr == true and 1 or -1,
+    vrr = vrr,
   }
 end
 

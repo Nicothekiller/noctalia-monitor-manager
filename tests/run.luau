@@ -736,14 +736,114 @@ test("panel renders Displays and Advanced tabs, snaps mixed-DPI custom position,
   assertTrue(string.find(h.getClipboard() or "", 'position = "3640x0"', 1, true) ~= nil,
     "Snap Right relative to rotated DP-2 should compute 2560 + 1080 = 3640")
 
-  -- Trigger Refresh and simulate updated monitor scale from service
+  -- Unedited DP-2 should auto-sync when its live coordinates change on monitors.list
+  local nextList = {}
+  for i, mon in ipairs(h.state["monitors.list"]) do
+    local copy = {}
+    for k, v in pairs(mon) do
+      copy[k] = v
+    end
+    nextList[i] = copy
+  end
+  nextList[2].x = 0
+  h.noctalia.state.set("monitors.list", nextList)
+  p.copyLuaFromBtn()
+  assertTrue(string.find(h.getClipboard() or "", 'output = "DP-2", mode = "1920x1080@60.00", position = "auto"', 1, true) ~= nil,
+    "Unedited sibling draft should sync when Hyprland moves it to 0x0")
+
+  -- Trigger Refresh and simulate service publishing monitors.list + monitors.resync
   p.onRefreshClicked()
   assertEq(h.state["monitors.cmd"].op, "refresh")
+  assertEq(h.state["monitors.cmd"].resync, true)
   h.state["monitors.list"][1].scale = 2
   h.noctalia.state.set("monitors.list", h.state["monitors.list"])
+  h.noctalia.state.set("monitors.resync", { seq = 1, names = { "DP-1", "DP-2" } })
 
   p.copyLuaFromBtn()
   assertTrue(string.find(h.getClipboard() or "", "scale = 2", 1, true) ~= nil, "Refresh should resync drafts to newly fetched monitors")
+end)
+
+test("service resyncs auto-relayouted sibling monitor, preserves VRR mode, and keeps confirm timer on failed save", function()
+  local liveMonitors = {
+    makeMonitor({ id = 0, name = "eDP-1", width = 1920, height = 1080, refreshRate = 60, scale = 1, x = 3200, y = 0, availableModes = { "1920x1080@60.00Hz" } }),
+    makeMonitor({ id = 1, name = "HDMI-A-1", serial = "SER2", width = 1920, height = 1080, refreshRate = 60, scale = 1, x = 0, y = 0, availableModes = { "1920x1080@60.00Hz" } }),
+  }
+  local h = makeMockHarness()
+  h.startService()
+
+  local evalSnippets = {}
+  local function respondHypr(argv)
+    if argv[1] == "hyprctl" and argv[2] == "--batch" then
+      return { exitCode = 0, stdout = h.noctalia.json.encode(liveMonitors) .. "\n\n[]" }
+    elseif argv[1] == "hyprctl" and argv[2] == "monitors" then
+      return { exitCode = 0, stdout = h.noctalia.json.encode(liveMonitors) }
+    elseif argv[1] == "hyprctl" and argv[2] == "workspaces" then
+      return { exitCode = 0, stdout = "[]" }
+    elseif argv[1] == "hyprctl" and argv[2] == "eval" then
+      table.insert(evalSnippets, argv[3])
+      if string.find(argv[3], 'output = "HDMI-A-1"', 1, true) and string.find(argv[3], 'position = "auto-right"', 1, true) then
+        -- Simulate Hyprland auto-relayout moving eDP-1 from 3200x0 to 0x0
+        liveMonitors[1].x = 0
+        liveMonitors[2].x = 1920
+      elseif string.find(argv[3], "vrr = -1", 1, true) then
+        liveMonitors[2].vrr = false
+      elseif string.find(argv[3], "vrr = 1", 1, true) then
+        liveMonitors[2].vrr = true
+      end
+      return { exitCode = 0, stdout = "ok" }
+    elseif argv[1] == "sleep" then
+      return { exitCode = 0, stdout = "" }
+    end
+    return { exitCode = 1, stderr = "unexpected" }
+  end
+
+  h.flushAsync(respondHypr)
+
+  -- Apply HDMI-A-1 with auto-right and vrr = 2 (fullscreen only)
+  h.noctalia.state.set("monitors.cmd", {
+    op = "apply",
+    name = "HDMI-A-1",
+    snippet = 'hl.monitor({ output = "HDMI-A-1", mode = "1920x1080@60.00", position = "auto-right", scale = 1, mirror = "", disabled = false, transform = 0, vrr = 2 })',
+  })
+
+  while #h.asyncQueue > 0 do
+    if h.asyncQueue[1].argv[1] == "sleep" then
+      break
+    end
+    local item = h.popAsync()
+    item.cb(respondHypr(item.argv))
+  end
+
+  -- Sibling eDP-1 moved from 3200x0 to 0x0, so resync must include BOTH HDMI-A-1 and eDP-1
+  local resync = h.state["monitors.resync"]
+  assertTrue(resync ~= nil and table.find(resync.names, "HDMI-A-1") ~= nil, "resync should include applied HDMI-A-1")
+  assertTrue(table.find(resync.names, "eDP-1") ~= nil, "resync should include auto-relayouted eDP-1")
+  -- monitors.list must preserve configured vrrMode = 2 on HDMI-A-1
+  assertEq(h.state["monitors.list"][2].vrrMode, 2)
+  assertEq(h.loadCodec().initDraft(h.state["monitors.list"][2]).vrr, 2)
+
+  -- Failed save_defaults (because eDP-1 is disabled) must NOT cancel the active confirm countdown
+  liveMonitors[1].disabled = true
+  h.noctalia.state.set("monitors.cmd", { op = "save_defaults" })
+  while #h.asyncQueue > 0 do
+    if h.asyncQueue[1].argv[1] == "sleep" then
+      break
+    end
+    local item = h.popAsync()
+    item.cb(respondHypr(item.argv))
+  end
+  assertTrue(h.state["monitors.confirm"] ~= nil and h.state["monitors.confirm"].active == true,
+    "failed save_defaults must not cancel auto-revert timer")
+
+  -- Drain countdown -> auto-revert sends vrr = -1 to reset HDMI-A-1 back to global
+  h.flushAsync(respondHypr)
+  local sawResetVrr = false
+  for _, s in ipairs(evalSnippets) do
+    if string.find(s, "vrr = -1", 1, true) then
+      sawResetVrr = true
+    end
+  end
+  assertTrue(sawResetVrr, "revert should emit vrr = -1 to reset VRR back to global")
 end)
 
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))

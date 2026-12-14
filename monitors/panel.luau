@@ -30,7 +30,6 @@ local snapTargetIdx = {}
 local moveWsIdx = 0
 local moveMonIdx = 0
 local activeTab = "basic"
-local resyncAllPending = false
 local lastResyncSeq = nil
 
 local function sendCmd(cmd)
@@ -41,15 +40,20 @@ local function initDraft(mon)
   drafts[mon.name] = codec.initDraft(mon)
 end
 
-local function syncDrafts()
-  if resyncAllPending then
-    drafts = {}
-    resyncAllPending = false
+local function clearDependentMirrors(sourceName)
+  for otherName, otherDraft in pairs(drafts) do
+    if otherName ~= sourceName and otherDraft.mirror == sourceName then
+      otherDraft.mirror = ""
+    end
   end
+end
+
+local function syncDrafts(prevByName)
   local seen = {}
   for _, mon in ipairs(monitors) do
     seen[mon.name] = true
-    if drafts[mon.name] == nil then
+    local prev = prevByName and prevByName[mon.name]
+    if drafts[mon.name] == nil or (prev and not codec.draftDiffers(prev, drafts[mon.name])) then
       initDraft(mon)
     end
   end
@@ -155,13 +159,15 @@ local function applySingleCard(mon)
   local snippet, errKey, target = codec.draftToSnippet(mon, draft, liveTargetStates())
   if snippet == nil then
     if errKey == "warn_mirror_target" then
+      errMsg = nil
       statusMsg = noctalia.tr("warn_mirror_target", { target = target or mon.name })
     else
-      statusMsg = noctalia.tr(errKey or "err_unsafe_rule")
+      errMsg = noctalia.tr(errKey or "err_unsafe_rule")
     end
     render()
     return
   end
+  errMsg = nil
   sendCmd({ op = "apply", name = mon.name, snippet = snippet })
 end
 
@@ -265,10 +271,12 @@ local function customPositionControls(mon, draft)
       ui.label({ text = noctalia.tr("custom_x"), color = "on_surface_variant" }),
       ui.input({ key = "x-" .. name, value = draft.customX, width = 100, placeholder = "0", onChange = function(v)
         drafts[name].customX = v
+        render()
       end }),
       ui.label({ text = noctalia.tr("custom_y"), color = "on_surface_variant" }),
       ui.input({ key = "y-" .. name, value = draft.customY, width = 100, placeholder = "0", onChange = function(v)
         drafts[name].customY = v
+        render()
       end }),
     }),
   }
@@ -276,7 +284,8 @@ local function customPositionControls(mon, draft)
   local others = {}
   local otherNames = {}
   for _, other in ipairs(monitors) do
-    if other.name ~= name and not other.disabled then
+    local otherDraft = drafts[other.name]
+    if other.name ~= name and otherDraft and otherDraft.enabled and (otherDraft.mirror or "") == "" then
       table.insert(others, other)
       table.insert(otherNames, other.name)
     end
@@ -360,7 +369,11 @@ local function monitorCard(mon)
       selectedIndex = mirrorIdx,
       onChange = function(idx)
         local i = tonumber(idx) or 0
-        drafts[name].mirror = i == 0 and "" or (mirrorOpts[i + 1] or "")
+        local nextMirror = i == 0 and "" or (mirrorOpts[i + 1] or "")
+        drafts[name].mirror = nextMirror
+        if nextMirror ~= "" then
+          clearDependentMirrors(name)
+        end
         render()
       end,
     }),
@@ -409,7 +422,11 @@ local function monitorCard(mon)
     ui.toggle({
       checked = draft.enabled,
       onChange = function(v)
-        drafts[name].enabled = v == true or v == "true"
+        local enabled = v == true or v == "true"
+        drafts[name].enabled = enabled
+        if not enabled then
+          clearDependentMirrors(name)
+        end
         render()
       end,
     }),
@@ -542,20 +559,22 @@ local function copyLua()
       if snippet ~= nil then
         table.insert(lines, snippet)
       elseif errKey == "warn_mirror_target" then
+        errMsg = nil
         statusMsg = noctalia.tr("warn_mirror_target", { target = target or mon.name })
         render()
         return
       elseif errKey ~= nil then
-        statusMsg = noctalia.tr(errKey)
+        errMsg = noctalia.tr(errKey)
         render()
         return
       end
     end
   end
   if noctalia.copyToClipboard(table.concat(lines, "\n"), "text/plain") then
+    errMsg = nil
     statusMsg = noctalia.tr("copied")
   else
-    statusMsg = noctalia.tr("err_copy_failed")
+    errMsg = noctalia.tr("err_copy_failed")
   end
   render()
 end
@@ -563,10 +582,11 @@ end
 local function applyAll()
   local snippets, skipped, err = codec.validateDrafts(monitors, drafts)
   if err then
-    statusMsg = noctalia.tr(err.key or "err_unsafe_rule")
+    errMsg = noctalia.tr(err.key or "err_unsafe_rule")
     render()
     return
   end
+  errMsg = nil
   local warning = nil
   if #skipped > 0 then
     warning = noctalia.tr("warn_mirror_target", { target = table.concat(skipped, ", ") })
@@ -583,8 +603,7 @@ function onCloseClicked()
 end
 
 function onRefreshClicked()
-  resyncAllPending = true
-  sendCmd({ op = "refresh" })
+  sendCmd({ op = "refresh", resync = true })
 end
 
 function onRevertClicked()
@@ -777,8 +796,12 @@ end
 
 noctalia.state.watch("monitors.list", function(value)
   if type(value) == "table" then
+    local prevByName = {}
+    for _, mon in ipairs(monitors) do
+      prevByName[mon.name] = mon
+    end
     monitors = value
-    syncDrafts()
+    syncDrafts(prevByName)
     render()
   end
 end)
