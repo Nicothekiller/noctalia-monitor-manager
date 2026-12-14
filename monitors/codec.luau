@@ -8,6 +8,9 @@ codec.POS_PRESETS = { "auto", "auto-right", "auto-left", "auto-up", "auto-down",
 codec.TRANSFORM_VALUES = { 0, 1, 2, 3, 4, 5, 6, 7 }
 codec.VRR_VALUES = { -1, 0, 1, 2, 3 } -- -1 = global / unset (omitted from snippet)
 
+local RATE_EPS = 0.5
+local SCALE_EPS = 0.005
+
 local PRESET_SET = {
   auto = true,
   ["auto-right"] = true,
@@ -22,145 +25,30 @@ local MODE_PRESET_SET = {
   highrr = true,
 }
 
-function codec.outputNameSafe(name)
-  return type(name) == "string" and string.find(name, codec.OUTPUT_NAME_PATTERN) ~= nil
-end
+local DISABLED_KEYS = { output = true, disabled = true }
+local MIRROR_KEYS = { output = true, mirror = true, disabled = true }
+local EXTEND_KEYS = {
+  output = true,
+  mode = true,
+  position = true,
+  scale = true,
+  mirror = true,
+  disabled = true,
+  transform = true,
+  vrr = true,
+}
 
-function codec.snippetSafe(s)
-  return type(s) == "string" and string.find(s, "['\n\r`$\\]") == nil
-end
-
-function codec.identifiable(mon)
-  return mon ~= nil and mon.identity ~= nil and mon.identity ~= "\n\n\n"
-end
-
-function codec.roundScale(v)
-  local n = tonumber(v) or 1
-  if n <= 0 then
-    n = 1
-  end
-  return math.floor(n * 100 + 0.5) / 100
-end
-
-function codec.formatScale(v)
-  local s = string.format("%.2f", codec.roundScale(v))
-  s = string.gsub(s, "0+$", "")
-  s = string.gsub(s, "%.$", "")
-  return s
-end
-
-function codec.validScaleForResolution(width, height, scale)
-  local s = codec.roundScale(scale)
-  if s <= 0 then
-    return false
-  end
-  local w = tonumber(width)
-  local h = tonumber(height)
-  if w == nil or h == nil or w <= 0 or h <= 0 then
-    return true
-  end
-  local sw = w / s
-  local sh = h / s
-  return math.abs(sw - math.floor(sw + 0.5)) < 1e-3
-    and math.abs(sh - math.floor(sh + 0.5)) < 1e-3
-end
-
-function codec.validScalesForResolution(width, height)
-  local out = {}
-  for step = 50, 300, 5 do
-    local s = step / 100
-    if codec.validScaleForResolution(width, height, s) then
-      table.insert(out, codec.formatScale(s))
+local function onlyAllowedKeys(tbl, allowed)
+  for k in pairs(tbl) do
+    if not allowed[k] then
+      return false
     end
   end
-  return out
+  return true
 end
 
-function codec.draftModeDimensions(mon, draft)
-  local w, h = tonumber(mon and mon.width) or 0, tonumber(mon and mon.height) or 0
-  if draft then
-    local opts = codec.modeOptions(mon)
-    local mode = opts[(draft.modeIdx or 0) + 1]
-    if type(mode) == "string" then
-      local mw, mh = string.match(mode, "^(%d+)x(%d+)@")
-      if mw and mh then
-        w, h = tonumber(mw) or w, tonumber(mh) or h
-      end
-    end
-  end
-  return w, h
-end
-
-function codec.modeOptions(mon)
-  local opts = { "preferred", "highres", "highrr" }
-  for _, m in ipairs((mon and mon.modes) or {}) do
-    table.insert(opts, m)
-  end
-  return opts
-end
-
--- Match current mode by resolution + numeric rate within 0.5 Hz because raw
--- floats from hyprctl rarely reproduce exact mode strings.
-function codec.resolveMode(mon)
-  if not mon or (mon.width or 0) <= 0 or (mon.height or 0) <= 0 then
-    return "preferred"
-  end
-  local prefix = string.format("%dx%d@", mon.width, mon.height)
-  for _, mode in ipairs(mon.modes or {}) do
-    if string.sub(mode, 1, #prefix) == prefix and (mon.refreshRate or 0) > 0 then
-      local rate = tonumber(string.sub(mode, #prefix + 1))
-      if rate ~= nil and math.abs(rate - mon.refreshRate) < 0.5 then
-        return mode
-      end
-    end
-  end
-  return "preferred"
-end
-
-function codec.resolveModeIndex(mon, options)
-  if not mon or (mon.width or 0) <= 0 then
-    return 0
-  end
-  local prefix = string.format("%dx%d@", mon.width, mon.height)
-  for i, opt in ipairs(options) do
-    if string.sub(opt, 1, #prefix) == prefix and (mon.refreshRate or 0) > 0 then
-      local rate = tonumber(string.sub(opt, #prefix + 1))
-      if rate ~= nil and math.abs(rate - mon.refreshRate) < 0.5 then
-        return i - 1
-      end
-    end
-  end
-  return 0
-end
-
-function codec.logicalSize(mon)
-  local scale = tonumber(mon and mon.scale) or 1
-  if scale <= 0 then
-    scale = 1
-  end
-  local w = tonumber(mon and mon.width) or 0
-  local h = tonumber(mon and mon.height) or 0
-  local transform = math.floor(tonumber(mon and mon.transform) or 0)
-  if transform % 2 == 1 then
-    w, h = h, w
-  end
-  return math.floor(w / scale + 0.5), math.floor(h / scale + 0.5)
-end
-
-function codec.parseInteger(raw: any)
-  if type(raw) == "number" then
-    if raw % 1 == 0 then
-      return raw
-    end
-    return nil
-  elseif type(raw) == "string" then
-    local trimmed = string.match(raw, "^%s*(%-?%d+)%s*$")
-    if trimmed == nil then
-      return nil
-    end
-    return tonumber(trimmed)
-  end
-  return nil
+local function unquote(val)
+  return val and string.match(val, '^"([^"]*)"$') or nil
 end
 
 local function validModeString(mode)
@@ -189,6 +77,146 @@ local function validIntRange(v, minVal, maxVal)
   return type(v) == "number" and v % 1 == 0 and v >= minVal and v <= maxVal
 end
 
+local function findModeMatch(list, mon)
+  if not mon or (mon.width or 0) <= 0 or (mon.height or 0) <= 0 or (mon.refreshRate or 0) <= 0 then
+    return nil, nil
+  end
+  local prefix = string.format("%dx%d@", mon.width, mon.height)
+  for i, mode in ipairs(list or {}) do
+    if string.sub(mode, 1, #prefix) == prefix then
+      local rate = tonumber(string.sub(mode, #prefix + 1))
+      if rate ~= nil and math.abs(rate - mon.refreshRate) < RATE_EPS then
+        return i, mode
+      end
+    end
+  end
+  return nil, nil
+end
+
+function codec.outputNameSafe(name)
+  return type(name) == "string" and string.find(name, codec.OUTPUT_NAME_PATTERN) ~= nil
+end
+
+function codec.snippetSafe(s)
+  return type(s) == "string" and string.find(s, "['\n\r`$\\]") == nil
+end
+
+function codec.identifiable(mon)
+  return mon ~= nil and mon.identity ~= nil and mon.identity ~= "\n\n\n"
+end
+
+function codec.roundScale(v)
+  local n = tonumber(v) or 1
+  if n <= 0 then
+    n = 1
+  end
+  return math.floor(n * 100 + 0.5) / 100
+end
+
+function codec.formatScale(v)
+  local s = string.format("%.2f", codec.roundScale(v))
+  s = string.gsub(s, "0+$", "")
+  return (string.gsub(s, "%.$", ""))
+end
+
+function codec.validScaleForResolution(width, height, scale)
+  local s = codec.roundScale(scale)
+  if s <= 0 then
+    return false
+  end
+  local w, h = tonumber(width), tonumber(height)
+  if w == nil or h == nil or w <= 0 or h <= 0 then
+    return true
+  end
+  local sw, sh = w / s, h / s
+  return math.abs(sw - math.floor(sw + 0.5)) < 1e-3
+    and math.abs(sh - math.floor(sh + 0.5)) < 1e-3
+end
+
+function codec.validScalesForResolution(width, height)
+  local out = {}
+  for step = 50, 300, 5 do
+    local s = step / 100
+    if codec.validScaleForResolution(width, height, s) then
+      table.insert(out, codec.formatScale(s))
+    end
+  end
+  return out
+end
+
+function codec.modeOptions(mon)
+  local opts = { "preferred", "highres", "highrr" }
+  for _, m in ipairs((mon and mon.modes) or {}) do
+    table.insert(opts, m)
+  end
+  return opts
+end
+
+function codec.draftModeDimensions(mon, draft)
+  local w, h = tonumber(mon and mon.width) or 0, tonumber(mon and mon.height) or 0
+  if draft then
+    local mode = codec.modeOptions(mon)[(draft.modeIdx or 0) + 1]
+    if type(mode) == "string" then
+      local mw, mh = string.match(mode, "^(%d+)x(%d+)@")
+      if mw and mh then
+        w, h = tonumber(mw) or w, tonumber(mh) or h
+      end
+    end
+  end
+  return w, h
+end
+
+-- Match current mode by resolution + numeric rate within 0.5 Hz because raw
+-- floats from hyprctl rarely reproduce exact mode strings.
+function codec.resolveMode(mon)
+  local _, mode = findModeMatch(mon and mon.modes, mon)
+  return mode or "preferred"
+end
+
+function codec.resolveModeIndex(mon, options)
+  local idx = findModeMatch(options, mon)
+  return idx and (idx - 1) or 0
+end
+
+function codec.logicalSize(mon)
+  local scale = tonumber(mon and mon.scale) or 1
+  if scale <= 0 then
+    scale = 1
+  end
+  local w = tonumber(mon and mon.width) or 0
+  local h = tonumber(mon and mon.height) or 0
+  local transform = math.floor(tonumber(mon and mon.transform) or 0)
+  if transform % 2 == 1 then
+    w, h = h, w
+  end
+  return math.floor(w / scale + 0.5), math.floor(h / scale + 0.5)
+end
+
+function codec.parseInteger(raw: any)
+  if type(raw) == "number" then
+    return raw % 1 == 0 and raw or nil
+  elseif type(raw) == "string" then
+    local trimmed = string.match(raw, "^%s*(%-?%d+)%s*$")
+    return trimmed and tonumber(trimmed) or nil
+  end
+  return nil
+end
+
+function codec.monitorChanged(prev, cur)
+  if not prev then
+    return true
+  end
+  return prev.x ~= cur.x
+    or prev.y ~= cur.y
+    or prev.width ~= cur.width
+    or prev.height ~= cur.height
+    or math.abs((prev.refreshRate or 0) - (cur.refreshRate or 0)) >= RATE_EPS
+    or math.abs((prev.scale or 1) - (cur.scale or 1)) >= SCALE_EPS
+    or (prev.transform or 0) ~= (cur.transform or 0)
+    or prev.disabled ~= cur.disabled
+    or prev.mirroredFrom ~= cur.mirroredFrom
+end
+
 -- Build an `hl.monitor({...})` Lua snippet from a normalized spec table.
 -- Returns snippet string, or nil when validation fails.
 function codec.buildSnippet(spec)
@@ -210,14 +238,13 @@ function codec.buildSnippet(spec)
   if not validModeString(mode) or not validPositionString(pos) then
     return nil
   end
-  local scaleStr = codec.formatScale(spec.scale or 1)
   local parts = {
     string.format('output = "%s"', spec.output),
     string.format('mode = "%s"', mode),
     string.format('position = "%s"', pos),
-    string.format('scale = %s', scaleStr),
+    string.format("scale = %s", codec.formatScale(spec.scale or 1)),
     'mirror = ""',
-    'disabled = false',
+    "disabled = false",
   }
   if spec.transform ~= nil then
     local tr = tonumber(spec.transform)
@@ -295,67 +322,46 @@ function codec.parseSnippet(snippet)
     pos = comma + 2
   end
 
-  local output = fields.output and string.match(fields.output, '^"([^"]*)"$')
+  local output = unquote(fields.output)
   if not codec.outputNameSafe(output) then
     return nil
   end
 
   if fields.disabled == "true" then
-    for k in pairs(fields) do
-      if k ~= "output" and k ~= "disabled" then
-        return nil
-      end
+    if not onlyAllowedKeys(fields, DISABLED_KEYS) then
+      return nil
     end
     return { output = output, disabled = true }
   end
 
-  local mirrorVal = fields.mirror and string.match(fields.mirror, '^"([^"]*)"$')
+  local mirrorVal = unquote(fields.mirror)
   if mirrorVal ~= nil and mirrorVal ~= "" then
-    for k in pairs(fields) do
-      if k ~= "output" and k ~= "mirror" and k ~= "disabled" then
-        return nil
-      end
-    end
-    if fields.disabled ~= nil and fields.disabled ~= "false" then
-      return nil
-    end
-    if not codec.outputNameSafe(mirrorVal) or mirrorVal == output then
+    if not onlyAllowedKeys(fields, MIRROR_KEYS)
+        or (fields.disabled ~= nil and fields.disabled ~= "false")
+        or not codec.outputNameSafe(mirrorVal)
+        or mirrorVal == output then
       return nil
     end
     return { output = output, disabled = false, mirror = mirrorVal }
   end
 
-  if fields.disabled ~= "false" or mirrorVal ~= "" then
+  if fields.disabled ~= "false" or mirrorVal ~= "" or not onlyAllowedKeys(fields, EXTEND_KEYS) then
     return nil
   end
-  local mode = fields.mode and string.match(fields.mode, '^"([^"]*)"$')
-  local position = fields.position and string.match(fields.position, '^"([^"]*)"$')
+  local mode = unquote(fields.mode)
+  local position = unquote(fields.position)
   local scale = fields.scale and tonumber(fields.scale)
   if not validModeString(mode) or not validPositionString(position) or scale == nil or scale <= 0 then
     return nil
   end
 
-  local transform = nil
-  if fields.transform ~= nil then
-    transform = tonumber(fields.transform)
-    if not validIntRange(transform, 0, 7) then
-      return nil
-    end
+  local transform = fields.transform ~= nil and tonumber(fields.transform) or nil
+  if fields.transform ~= nil and not validIntRange(transform, 0, 7) then
+    return nil
   end
-
-  local vrr = nil
-  if fields.vrr ~= nil then
-    vrr = tonumber(fields.vrr)
-    if not validIntRange(vrr, -1, 3) then
-      return nil
-    end
-  end
-
-  for k in pairs(fields) do
-    if k ~= "output" and k ~= "mode" and k ~= "position" and k ~= "scale"
-        and k ~= "mirror" and k ~= "disabled" and k ~= "transform" and k ~= "vrr" then
-      return nil
-    end
+  local vrr = fields.vrr ~= nil and tonumber(fields.vrr) or nil
+  if fields.vrr ~= nil and not validIntRange(vrr, -1, 3) then
+    return nil
   end
 
   return {
@@ -381,20 +387,32 @@ function codec.orderRules(rules)
   local plain, mirrors = {}, {}
   for _, rule in ipairs(rules or {}) do
     local parsed = type(rule) == "table" and codec.parseSnippet(rule.snippet) or nil
-    if parsed and parsed.mirror then
-      table.insert(mirrors, rule)
-    else
-      table.insert(plain, rule)
-    end
+    table.insert((parsed and parsed.mirror) and mirrors or plain, rule)
   end
-  local ordered = {}
-  for _, rule in ipairs(plain) do
-    table.insert(ordered, rule)
+  table.move(mirrors, 1, #mirrors, #plain + 1, plain)
+  return plain
+end
+
+local function specToTarget(parsed)
+  if parsed.disabled then
+    return { disabled = true }
   end
-  for _, rule in ipairs(mirrors) do
-    table.insert(ordered, rule)
+  if parsed.mirror then
+    return { mirror = parsed.mirror }
   end
-  return ordered
+  local w, h, hz = string.match(parsed.mode, "^(%d+)x(%d+)@([%d%.]+)$")
+  local x, y = string.match(parsed.position, "^(%-?%d+)x(%-?%d+)$")
+  return {
+    width = tonumber(w),
+    height = tonumber(h),
+    rate = tonumber(hz),
+    x = tonumber(x),
+    y = tonumber(y),
+    positionPreset = PRESET_SET[parsed.position] and parsed.position or "custom",
+    scale = parsed.scale,
+    transform = parsed.transform,
+    vrr = parsed.vrr,
+  }
 end
 
 function codec.targetFor(rule, byName)
@@ -406,47 +424,25 @@ function codec.targetFor(rule, byName)
   if not parsed or parsed.output ~= rule.name then
     return nil
   end
-  local canonical = codec.buildSnippet(parsed) or rule.snippet
-  local target = {
-    name = parsed.output,
-    identity = mon.identity,
-    snippet = canonical,
-    drift = 0,
-    attempts = 0,
-  }
-  if parsed.disabled then
-    target.disabled = true
-    return target
-  end
-  if parsed.mirror then
-    local source = byName[parsed.mirror]
+  local target = specToTarget(parsed)
+  if target.mirror then
+    local source = byName[target.mirror]
     if not codec.identifiable(source) then
       return nil
     end
-    target.mirror = parsed.mirror
     target.sourceIdentity = source.identity
-    return target
   end
-  local w, h, hz = string.match(parsed.mode, "^(%d+)x(%d+)@([%d%.]+)$")
-  local x, y = string.match(parsed.position, "^(%-?%d+)x(%-?%d+)$")
-  target.width = tonumber(w)
-  target.height = tonumber(h)
-  target.rate = tonumber(hz)
-  target.x = tonumber(x)
-  target.y = tonumber(y)
-  target.positionPreset = PRESET_SET[parsed.position] and parsed.position or "custom"
-  target.scale = parsed.scale
-  target.transform = parsed.transform
-  target.vrr = parsed.vrr
+  target.name = parsed.output
+  target.identity = mon.identity
+  target.snippet = codec.buildSnippet(parsed) or rule.snippet
+  target.drift = 0
+  target.attempts = 0
   return target
 end
 
 function codec.describeMismatch(target, mon)
   if target.disabled then
-    if mon.disabled == true then
-      return nil
-    end
-    return "disabled (wanted true, live false)"
+    return mon.disabled == true and nil or "disabled (wanted true, live false)"
   end
   if mon.disabled then
     return "disabled (wanted false, live true)"
@@ -462,7 +458,7 @@ function codec.describeMismatch(target, mon)
   end
   local reasons = {}
   if target.width ~= nil and (mon.width ~= target.width or mon.height ~= target.height
-      or math.abs(mon.refreshRate - target.rate) >= 0.5) then
+      or math.abs(mon.refreshRate - target.rate) >= RATE_EPS) then
     table.insert(reasons, string.format(
       "mode (wanted %dx%d@%.2f, live %dx%d@%.2f)",
       target.width,
@@ -473,7 +469,7 @@ function codec.describeMismatch(target, mon)
       mon.refreshRate or 0
     ))
   end
-  if math.abs((mon.scale or 1) - target.scale) >= 0.005 then
+  if math.abs((mon.scale or 1) - target.scale) >= SCALE_EPS then
     table.insert(reasons, string.format(
       "scale (wanted %s, live %s)",
       codec.formatScale(target.scale),
@@ -499,10 +495,7 @@ function codec.describeMismatch(target, mon)
   elseif target.vrr == 1 and mon.vrr ~= true then
     table.insert(reasons, "vrr (wanted on, live off)")
   end
-  if #reasons > 0 then
-    return table.concat(reasons, ", ")
-  end
-  return nil
+  return #reasons > 0 and table.concat(reasons, ", ") or nil
 end
 
 function codec.matches(target, mon)
@@ -514,24 +507,7 @@ function codec.matchesSnippet(snippet, mon)
   if not parsed or not mon or parsed.output ~= mon.name then
     return false
   end
-  if parsed.disabled then
-    return codec.matches({ disabled = true }, mon)
-  end
-  if parsed.mirror then
-    return codec.matches({ mirror = parsed.mirror }, mon)
-  end
-  local w, h, hz = string.match(parsed.mode, "^(%d+)x(%d+)@([%d%.]+)$")
-  local x, y = string.match(parsed.position, "^(%-?%d+)x(%-?%d+)$")
-  return codec.matches({
-    width = tonumber(w),
-    height = tonumber(h),
-    rate = tonumber(hz),
-    x = tonumber(x),
-    y = tonumber(y),
-    scale = parsed.scale,
-    transform = parsed.transform,
-    vrr = parsed.vrr,
-  }, mon)
+  return codec.matches(specToTarget(parsed), mon)
 end
 
 -- Hyprland separates `--batch` JSON arrays with a blank line; avoid `%s+`
@@ -544,9 +520,7 @@ function codec.splitBatchJson(stdout)
 end
 
 function codec.initDraft(mon)
-  local opts = codec.modeOptions(mon)
   local posIdx = 5
-  local cx, cy = tostring(mon.x or 0), tostring(mon.y or 0)
   if type(mon.positionPreset) == "string" and PRESET_SET[mon.positionPreset] then
     for i, preset in ipairs(codec.POS_PRESETS) do
       if preset == mon.positionPreset then
@@ -562,11 +536,11 @@ function codec.initDraft(mon)
     vrr = 1
   end
   return {
-    modeIdx = codec.resolveModeIndex(mon, opts),
+    modeIdx = codec.resolveModeIndex(mon, codec.modeOptions(mon)),
     scale = codec.roundScale(mon.scale or 1),
     posIdx = posIdx,
-    customX = cx,
-    customY = cy,
+    customX = tostring(mon.x or 0),
+    customY = tostring(mon.y or 0),
     enabled = not mon.disabled,
     mirror = mon.mirroredFrom or "",
     transform = mon.transform or 0,
@@ -574,13 +548,13 @@ function codec.initDraft(mon)
   }
 end
 
-function codec.draftDiffers(mon, draft)
+function codec.draftDiffers(mon, draft, baseDraft)
   if not mon or not draft then
     return false
   end
-  local base = codec.initDraft(mon)
+  local base = baseDraft or codec.initDraft(mon)
   return draft.modeIdx ~= base.modeIdx
-    or math.abs((tonumber(draft.scale) or 1) - base.scale) >= 0.005
+    or math.abs((tonumber(draft.scale) or 1) - base.scale) >= SCALE_EPS
     or draft.posIdx ~= base.posIdx
     or (draft.posIdx == 5 and (tostring(draft.customX) ~= base.customX or tostring(draft.customY) ~= base.customY))
     or draft.enabled ~= base.enabled
@@ -611,8 +585,7 @@ function codec.draftToSnippet(mon, draft, draftsByName, opts)
     return codec.buildSnippet({ output = mon.name, mirror = mirror }), nil
   end
 
-  local modeOpts = codec.modeOptions(mon)
-  local mode = modeOpts[(draft.modeIdx or 0) + 1] or "preferred"
+  local mode = codec.modeOptions(mon)[(draft.modeIdx or 0) + 1] or "preferred"
   local pos = codec.POS_PRESETS[(draft.posIdx or 0) + 1] or "auto"
   if pos == "custom" then
     local x = codec.parseInteger(draft.customX)
@@ -671,21 +644,14 @@ function codec.validateDrafts(monitors, drafts, opts)
         else
           return nil, skippedMirrors, { key = errKey, name = mon.name, detail = detail }
         end
-      elseif draft.enabled and (draft.mirror or "") ~= "" then
-        table.insert(mirrors, { name = mon.name, snippet = snippet })
       else
-        table.insert(plain, { name = mon.name, snippet = snippet })
+        local bucket = (draft.enabled and (draft.mirror or "") ~= "") and mirrors or plain
+        table.insert(bucket, { name = mon.name, snippet = snippet })
       end
     end
   end
-  local snippets = {}
-  for _, rule in ipairs(plain) do
-    table.insert(snippets, rule)
-  end
-  for _, rule in ipairs(mirrors) do
-    table.insert(snippets, rule)
-  end
-  return snippets, skippedMirrors, nil
+  table.move(mirrors, 1, #mirrors, #plain + 1, plain)
+  return plain, skippedMirrors, nil
 end
 
 return codec

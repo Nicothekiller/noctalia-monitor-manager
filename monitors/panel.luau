@@ -8,13 +8,20 @@
 local codec = require("./codec.luau")
 
 local WS_DRAG = "nic-ws"
-local TRANSFORM_KEYS = {
-  "transform_0", "transform_1", "transform_2", "transform_3",
-  "transform_4", "transform_5", "transform_6", "transform_7",
+local TRANSFORM_OPTS = {}
+for i = 0, 7 do
+  table.insert(TRANSFORM_OPTS, noctalia.tr("transform_" .. tostring(i)))
+end
+local VRR_OPTS = {
+  noctalia.tr("vrr_unset"),
+  noctalia.tr("vrr_off"),
+  noctalia.tr("vrr_on"),
+  noctalia.tr("vrr_fullscreen"),
+  noctalia.tr("vrr_fullscreen_video"),
 }
-local VRR_KEYS = { "vrr_unset", "vrr_off", "vrr_on", "vrr_fullscreen", "vrr_fullscreen_video" }
 
 local showSpecial = false
+local isOpen = false
 
 local function refreshConfig()
   local v = noctalia.getConfig("show_special")
@@ -26,11 +33,13 @@ refreshConfig()
 local monitors = noctalia.state.get("monitors.list") or {}
 local workspaces = noctalia.state.get("monitors.workspaces") or {}
 local errMsg = noctalia.state.get("monitors.error")
-local statusMsg = noctalia.state.get("monitors.status") or noctalia.tr("status_idle")
-local confirmState = noctalia.state.get("monitors.confirm")
-local disableScaleChecks = noctalia.state.get("monitors.disableScaleChecks") == true
+local initialMeta = noctalia.state.get("monitors.meta") or {}
+local statusMsg = type(initialMeta.status) == "string" and initialMeta.status or noctalia.tr("status_idle")
+local confirmState = initialMeta.confirm
+local disableScaleChecks = initialMeta.disableScaleChecks == true
 
 local drafts = {}
+local baseDrafts = {}
 local snapTargetIdx = {}
 local moveWsIdx = 0
 local moveMonIdx = 0
@@ -41,8 +50,22 @@ local function sendCmd(cmd)
   noctalia.state.set("monitors.cmd", cmd)
 end
 
+local function cloneDraft(src)
+  local copy = {}
+  for k, v in pairs(src) do
+    copy[k] = v
+  end
+  return copy
+end
+
 local function initDraft(mon)
-  drafts[mon.name] = codec.initDraft(mon)
+  local base = codec.initDraft(mon)
+  baseDrafts[mon.name] = base
+  drafts[mon.name] = cloneDraft(base)
+end
+
+local function isDraftDirty(mon, draft)
+  return codec.draftDiffers(mon, draft, baseDrafts[mon.name])
 end
 
 local function clearDependentMirrors(sourceName)
@@ -77,13 +100,17 @@ local function syncDrafts(prevByName)
   for _, mon in ipairs(monitors) do
     seen[mon.name] = true
     local prev = prevByName and prevByName[mon.name]
-    if drafts[mon.name] == nil or (prev and not codec.draftDiffers(prev, drafts[mon.name])) then
-      initDraft(mon)
+    local prevBase = prev and baseDrafts[mon.name] or nil
+    local nextBase = codec.initDraft(mon)
+    baseDrafts[mon.name] = nextBase
+    if drafts[mon.name] == nil or (prev and not codec.draftDiffers(prev, drafts[mon.name], prevBase)) then
+      drafts[mon.name] = cloneDraft(nextBase)
     end
   end
   for name in pairs(drafts) do
     if not seen[name] then
       drafts[name] = nil
+      baseDrafts[name] = nil
       snapTargetIdx[name] = nil
     end
   end
@@ -92,12 +119,21 @@ end
 local function liveTargetStates()
   local states = {}
   for _, mon in ipairs(monitors) do
-    states[mon.name] = {
-      enabled = not mon.disabled,
-      mirror = mon.mirroredFrom or "",
-    }
+    states[mon.name] = { enabled = not mon.disabled, mirror = mon.mirroredFrom or "" }
   end
   return states
+end
+
+local function extendedOtherMonitors(excludeName)
+  local list, names = {}, {}
+  for _, other in ipairs(monitors) do
+    local otherDraft = drafts[other.name]
+    if other.name ~= excludeName and otherDraft and otherDraft.enabled and (otherDraft.mirror or "") == "" then
+      table.insert(list, other)
+      table.insert(names, other.name)
+    end
+  end
+  return list, names
 end
 
 local function monitorSubtitle(mon)
@@ -111,10 +147,7 @@ local function monitorSubtitle(mon)
   if #parts > 0 then
     return table.concat(parts, " ")
   end
-  if type(mon.description) == "string" and mon.description ~= "" then
-    return mon.description
-  end
-  return nil
+  return (type(mon.description) == "string" and mon.description ~= "") and mon.description or nil
 end
 
 local function currentModeString(mon)
@@ -146,8 +179,7 @@ local function draftPosition(mon, draft)
 end
 
 local function snapPosition(mon, other, side)
-  local draft = drafts[mon.name]
-  local otherDraft = drafts[other.name]
+  local draft, otherDraft = drafts[mon.name], drafts[other.name]
   local ox, oy = draftPosition(other, otherDraft)
   local ow, oh = draftDimensions(other, otherDraft)
   local sw, sh = draftDimensions(mon, draft)
@@ -194,7 +226,7 @@ local function applySingleCard(mon)
   sendCmd({ op = "apply", name = mon.name, snippet = snippet })
 end
 
-local function cardHeader(mon, draft)
+local function cardHeader(mon, isDirty)
   local badges = {}
   if mon.focused then
     table.insert(badges, ui.label({ text = "●", color = "primary", fontSize = 12 }))
@@ -209,13 +241,11 @@ local function cardHeader(mon, draft)
       color = "primary",
     }))
   end
-  if codec.draftDiffers(mon, draft) then
+  if isDirty then
     table.insert(badges, ui.label({ text = noctalia.tr("badge_modified"), fontSize = 12, color = "primary" }))
   end
 
-  local titleNodes = {
-    ui.label({ text = mon.name, fontWeight = "bold" }),
-  }
+  local titleNodes = { ui.label({ text = mon.name, fontWeight = "bold" }) }
   local sub = monitorSubtitle(mon)
   if sub then
     table.insert(titleNodes, ui.label({ text = sub, fontSize = 11, color = "on_surface_variant" }))
@@ -228,66 +258,44 @@ local function cardHeader(mon, draft)
   })
 end
 
-local function visibleWorkspaces()
-  local out = {}
-  for _, w in ipairs(workspaces) do
-    if showSpecial or string.sub(w.name or "", 1, 8) ~= "special:" then
-      table.insert(out, w)
-    end
+local function cardShell(key, mon, isDirty, leftActions, bodyNodes)
+  local children = { cardHeader(mon, isDirty) }
+  for _, node in ipairs(bodyNodes) do
+    table.insert(children, node)
   end
-  return out
-end
+  local actionRow = {}
+  for _, node in ipairs(leftActions) do
+    table.insert(actionRow, node)
+  end
+  if isDirty then
+    table.insert(actionRow, ui.button({
+      text = noctalia.tr("reset"),
+      variant = "ghost",
+      onClick = function()
+        resetDraft(mon)
+        render()
+      end,
+    }))
+  end
+  table.insert(actionRow, ui.button({
+    text = noctalia.tr("apply"),
+    variant = "primary",
+    onClick = function()
+      applySingleCard(mon)
+    end,
+  }))
+  table.insert(children, ui.row({ gap = 8, align = "center" }, actionRow))
 
-local function wsChip(w)
-  return ui.dragSource({
-    key = "ws-" .. tostring(w.id),
-    dragType = WS_DRAG,
-    payload = tostring(w.id),
-    previewAncestor = 0,
-    liftFromLayout = false,
-    tooltip = noctalia.tr("ws_drag_tooltip"),
-  }, {
-    ui.row({
-      gap = 6,
-      align = "center",
-      padding = 6,
-      fill = "surface_variant/0.4",
-      radius = 10,
-    }, {
-      ui.glyph({ name = "drag-drop", size = 13, color = "on_surface_variant" }),
-      ui.label({ text = w.name, flexGrow = 1 }),
-    }),
-  })
-end
-
-local function wsColumn(mon)
-  local children = {
-    ui.label({ text = mon.name, fontWeight = "bold", fontSize = 12, color = "on_surface_variant" }),
-  }
-  local count = 0
-  for _, w in ipairs(visibleWorkspaces()) do
-    if w.monitor == mon.name then
-      table.insert(children, wsChip(w))
-      count += 1
-    end
-  end
-  if count == 0 then
-    table.insert(children, ui.label({ text = noctalia.tr("empty_column"), fontSize = 12, color = "on_surface_variant" }))
-  end
-  return ui.dropZone({
-    key = "ws-col-" .. mon.name,
-    accepts = { WS_DRAG },
-    value = mon.name,
-    onDrop = "onWsDropped",
-    gap = 6,
-    padding = 8,
-    radius = 12,
+  return ui.column({
+    key = key,
+    gap = 10,
+    padding = 12,
+    radius = 14,
     fill = "surface_variant/0.15",
-    flexGrow = 1,
   }, children)
 end
 
-local function customPositionControls(mon, draft)
+local function customPositionControls(mon, draft, others, otherNames)
   local name = mon.name
   local rows = {
     ui.row({ gap = 8, align = "center" }, {
@@ -304,20 +312,11 @@ local function customPositionControls(mon, draft)
     }),
   }
 
-  local others = {}
-  local otherNames = {}
-  for _, other in ipairs(monitors) do
-    local otherDraft = drafts[other.name]
-    if other.name ~= name and otherDraft and otherDraft.enabled and (otherDraft.mirror or "") == "" then
-      table.insert(others, other)
-      table.insert(otherNames, other.name)
-    end
-  end
   if #others > 0 then
     local idx = math.min(snapTargetIdx[name] or 0, #others - 1)
     snapTargetIdx[name] = idx
     local targetMon = others[idx + 1]
-    table.insert(rows, ui.row({ gap = 6, align = "center" }, {
+    local snapButtons = {
       ui.label({ text = noctalia.tr("snap_relative"), fontSize = 12, color = "on_surface_variant" }),
       ui.select({
         options = otherNames,
@@ -327,23 +326,18 @@ local function customPositionControls(mon, draft)
           render()
         end,
       }),
-      ui.button({ text = noctalia.tr("snap_left"), variant = "ghost", onClick = function()
-        snapPosition(mon, targetMon, "left")
-        render()
-      end }),
-      ui.button({ text = noctalia.tr("snap_right"), variant = "ghost", onClick = function()
-        snapPosition(mon, targetMon, "right")
-        render()
-      end }),
-      ui.button({ text = noctalia.tr("snap_above"), variant = "ghost", onClick = function()
-        snapPosition(mon, targetMon, "above")
-        render()
-      end }),
-      ui.button({ text = noctalia.tr("snap_below"), variant = "ghost", onClick = function()
-        snapPosition(mon, targetMon, "below")
-        render()
-      end }),
-    }))
+    }
+    for _, side in ipairs({ "left", "right", "above", "below" }) do
+      table.insert(snapButtons, ui.button({
+        text = noctalia.tr("snap_" .. side),
+        variant = "ghost",
+        onClick = function()
+          snapPosition(mon, targetMon, side)
+          render()
+        end,
+      }))
+    end
+    table.insert(rows, ui.row({ gap = 6, align = "center" }, snapButtons))
   end
   return ui.column({ gap = 6 }, rows)
 end
@@ -354,28 +348,19 @@ local function monitorCard(mon)
   if draft == nil then
     return ui.box({})
   end
-  local opts = codec.modeOptions(mon)
-  local posOpts = codec.POS_PRESETS
-  local posIsCustom = posOpts[draft.posIdx + 1] == "custom"
-
-  -- Mirror targets: every other monitor whose intended draft is enabled and extended.
+  local isDirty = isDraftDirty(mon, draft)
+  local others, otherNames = extendedOtherMonitors(name)
   local mirrorOpts = { noctalia.tr("mirror_off") }
   local mirrorIdx = 0
-  for _, other in ipairs(monitors) do
-    local otherDraft = drafts[other.name]
-    if other.name ~= name and otherDraft and otherDraft.enabled and (otherDraft.mirror or "") == "" then
-      table.insert(mirrorOpts, other.name)
-      if draft.mirror == other.name then
-        mirrorIdx = #mirrorOpts - 1
-      end
+  for _, otherName in ipairs(otherNames) do
+    table.insert(mirrorOpts, otherName)
+    if draft.mirror == otherName then
+      mirrorIdx = #mirrorOpts - 1
     end
   end
-  local targetDraft = draft.mirror ~= "" and drafts[draft.mirror] or nil
-  local isMirroring = draft.mirror ~= nil and draft.mirror ~= ""
-    and targetDraft ~= nil and targetDraft.enabled and (targetDraft.mirror or "") == ""
+  local isMirroring = isValidMirrorTarget(draft.mirror)
 
-  local cardChildren = {
-    cardHeader(mon, draft),
+  local body = {
     ui.label({
       text = string.format("%s: %s s=%s", noctalia.tr("current"), currentModeString(mon), codec.formatScale(mon.scale)),
       fontSize = 12,
@@ -403,21 +388,21 @@ local function monitorCard(mon)
   }
 
   if not isMirroring then
-    table.insert(cardChildren, ui.label({ text = noctalia.tr("mode"), fontSize = 12, color = "on_surface_variant" }))
-    table.insert(cardChildren, ui.select({
-      options = opts,
+    table.insert(body, ui.label({ text = noctalia.tr("mode"), fontSize = 12, color = "on_surface_variant" }))
+    table.insert(body, ui.select({
+      options = codec.modeOptions(mon),
       selectedIndex = draft.modeIdx,
       onChange = function(idx)
         drafts[name].modeIdx = tonumber(idx) or 0
         render()
       end,
     }))
-    table.insert(cardChildren, ui.label({
+    table.insert(body, ui.label({
       text = string.format("%s — %s", noctalia.tr("scale"), codec.formatScale(draft.scale)),
       fontSize = 12,
       color = "on_surface_variant",
     }))
-    table.insert(cardChildren, ui.slider({
+    table.insert(body, ui.slider({
       min = 0.5,
       max = 3,
       step = 0.05,
@@ -431,7 +416,7 @@ local function monitorCard(mon)
       local mw, mh = codec.draftModeDimensions(mon, draft)
       if not codec.validScaleForResolution(mw, mh, draft.scale) then
         local valid = codec.validScalesForResolution(mw, mh)
-        table.insert(cardChildren, ui.label({
+        table.insert(body, ui.label({
           text = noctalia.tr("warn_invalid_scale", {
             scale = codec.formatScale(draft.scale),
             width = tostring(mw),
@@ -443,21 +428,21 @@ local function monitorCard(mon)
         }))
       end
     end
-    table.insert(cardChildren, ui.label({ text = noctalia.tr("position"), fontSize = 12, color = "on_surface_variant" }))
-    table.insert(cardChildren, ui.select({
-      options = posOpts,
+    table.insert(body, ui.label({ text = noctalia.tr("position"), fontSize = 12, color = "on_surface_variant" }))
+    table.insert(body, ui.select({
+      options = codec.POS_PRESETS,
       selectedIndex = draft.posIdx,
       onChange = function(idx)
         drafts[name].posIdx = tonumber(idx) or 0
         render()
       end,
     }))
-    if posIsCustom then
-      table.insert(cardChildren, customPositionControls(mon, draft))
+    if codec.POS_PRESETS[draft.posIdx + 1] == "custom" then
+      table.insert(body, customPositionControls(mon, draft, others, otherNames))
     end
   end
 
-  local actionRow = {
+  local leftActions = {
     ui.toggle({
       checked = draft.enabled,
       onChange = function(v)
@@ -471,32 +456,7 @@ local function monitorCard(mon)
     }),
     ui.label({ text = noctalia.tr("enabled"), flexGrow = 1 }),
   }
-  if codec.draftDiffers(mon, draft) then
-    table.insert(actionRow, ui.button({
-      text = noctalia.tr("reset"),
-      variant = "ghost",
-      onClick = function()
-        resetDraft(mon)
-        render()
-      end,
-    }))
-  end
-  table.insert(actionRow, ui.button({
-    text = noctalia.tr("apply"),
-    variant = "primary",
-    onClick = function()
-      applySingleCard(mon)
-    end,
-  }))
-  table.insert(cardChildren, ui.row({ gap = 8, align = "center" }, actionRow))
-
-  return ui.column({
-    key = "card-" .. name,
-    gap = 10,
-    padding = 12,
-    radius = 14,
-    fill = "surface_variant/0.15",
-  }, cardChildren)
+  return cardShell("card-" .. name, mon, isDirty, leftActions, body)
 end
 
 local function advancedCard(mon)
@@ -505,96 +465,47 @@ local function advancedCard(mon)
   if draft == nil then
     return ui.box({})
   end
+  local isDirty = isDraftDirty(mon, draft)
+  local body = {}
 
-  local transformOpts = {}
-  local transformIdx = 0
-  for i, val in ipairs(codec.TRANSFORM_VALUES) do
-    table.insert(transformOpts, noctalia.tr(TRANSFORM_KEYS[i]))
-    if (draft.transform or 0) == val then
-      transformIdx = i - 1
-    end
-  end
-
-  local vrrOpts = {}
-  local vrrIdx = 0
-  for i, val in ipairs(codec.VRR_VALUES) do
-    table.insert(vrrOpts, noctalia.tr(VRR_KEYS[i]))
-    if (draft.vrr or -1) == val then
-      vrrIdx = i - 1
-    end
-  end
-
-  local children = {
-    cardHeader(mon, draft),
-  }
-
-  local isMirrored = isValidMirrorTarget(draft.mirror)
-  if not draft.enabled or isMirrored then
-    table.insert(children, ui.label({
+  if not draft.enabled or isValidMirrorTarget(draft.mirror) then
+    table.insert(body, ui.label({
       text = noctalia.tr("advanced_unavailable"),
       fontSize = 12,
       color = "on_surface_variant",
     }))
   else
-    table.insert(children, ui.label({ text = noctalia.tr("transform"), fontSize = 12, color = "on_surface_variant" }))
-    table.insert(children, ui.select({
-      options = transformOpts,
+    local transformIdx = (table.find(codec.TRANSFORM_VALUES, draft.transform or 0) or 1) - 1
+    table.insert(body, ui.label({ text = noctalia.tr("transform"), fontSize = 12, color = "on_surface_variant" }))
+    table.insert(body, ui.select({
+      options = TRANSFORM_OPTS,
       selectedIndex = transformIdx,
       onChange = function(idx)
-        local i = (tonumber(idx) or 0) + 1
-        drafts[name].transform = codec.TRANSFORM_VALUES[i] or 0
+        drafts[name].transform = codec.TRANSFORM_VALUES[(tonumber(idx) or 0) + 1] or 0
         render()
       end,
     }))
-    table.insert(children, ui.label({ text = noctalia.tr("vrr"), fontSize = 12, color = "on_surface_variant" }))
+    table.insert(body, ui.label({ text = noctalia.tr("vrr"), fontSize = 12, color = "on_surface_variant" }))
     if mon.vrrCapable == false then
-      table.insert(children, ui.label({
+      table.insert(body, ui.label({
         text = noctalia.tr("vrr_unsupported"),
         fontSize = 12,
         color = "on_surface_variant",
       }))
     else
-      table.insert(children, ui.select({
-        options = vrrOpts,
+      local vrrIdx = (table.find(codec.VRR_VALUES, draft.vrr or -1) or 1) - 1
+      table.insert(body, ui.select({
+        options = VRR_OPTS,
         selectedIndex = vrrIdx,
         onChange = function(idx)
-          local i = (tonumber(idx) or 0) + 1
-          drafts[name].vrr = codec.VRR_VALUES[i] or -1
+          drafts[name].vrr = codec.VRR_VALUES[(tonumber(idx) or 0) + 1] or -1
           render()
         end,
       }))
     end
   end
 
-  local actionRow = {
-    ui.box({ flexGrow = 1 }),
-  }
-  if codec.draftDiffers(mon, draft) then
-    table.insert(actionRow, ui.button({
-      text = noctalia.tr("reset"),
-      variant = "ghost",
-      onClick = function()
-        resetDraft(mon)
-        render()
-      end,
-    }))
-  end
-  table.insert(actionRow, ui.button({
-    text = noctalia.tr("apply"),
-    variant = "primary",
-    onClick = function()
-      applySingleCard(mon)
-    end,
-  }))
-  table.insert(children, ui.row({ gap = 8, align = "center" }, actionRow))
-
-  return ui.column({
-    key = "adv-card-" .. name,
-    gap = 10,
-    padding = 12,
-    radius = 14,
-    fill = "surface_variant/0.15",
-  }, children)
+  return cardShell("adv-card-" .. name, mon, isDirty, { ui.box({ flexGrow = 1 }) }, body)
 end
 
 local function copyLua()
@@ -635,43 +546,12 @@ local function applyAll()
     return
   end
   errMsg = nil
-  local warning = nil
-  if #skipped > 0 then
-    warning = noctalia.tr("warn_mirror_target", { target = table.concat(skipped, ", ") })
-  end
+  local warning = #skipped > 0 and noctalia.tr("warn_mirror_target", { target = table.concat(skipped, ", ") }) or nil
   sendCmd({ op = "apply_all", snippets = snippets, warning = warning })
 end
 
 function onWsDropped(payload, value)
   sendCmd({ op = "move", ws = payload, monitor = value })
-end
-
-function onCloseClicked()
-  panel.close()
-end
-
-function onRefreshClicked()
-  sendCmd({ op = "refresh", resync = true })
-end
-
-function onRevertClicked()
-  sendCmd({ op = "revert" })
-end
-
-function applyAllFromBtn()
-  applyAll()
-end
-
-function saveDefaultsFromBtn()
-  sendCmd({ op = "save_defaults" })
-end
-
-function copyLuaFromBtn()
-  copyLua()
-end
-
-function onConfirmLayout()
-  sendCmd({ op = "confirm_layout" })
 end
 
 local function confirmBanner()
@@ -694,34 +574,76 @@ local function confirmBanner()
     ui.button({
       text = noctalia.tr("confirm_keep"),
       variant = "primary",
-      onClick = "onConfirmLayout",
+      onClick = function()
+        sendCmd({ op = "confirm_layout" })
+      end,
     }),
     ui.button({
       text = noctalia.tr("confirm_revert"),
       variant = "destructive",
-      onClick = "onRevertClicked",
+      onClick = function()
+        sendCmd({ op = "revert" })
+      end,
+    }),
+  })
+end
+
+local function wsChip(w)
+  return ui.dragSource({
+    key = "ws-" .. tostring(w.id),
+    dragType = WS_DRAG,
+    payload = tostring(w.id),
+    previewAncestor = 0,
+    liftFromLayout = false,
+    tooltip = noctalia.tr("ws_drag_tooltip"),
+  }, {
+    ui.row({ gap = 6, align = "center", padding = 6, fill = "surface_variant/0.4", radius = 10 }, {
+      ui.glyph({ name = "drag-drop", size = 13, color = "on_surface_variant" }),
+      ui.label({ text = w.name, flexGrow = 1 }),
     }),
   })
 end
 
 local function workspaceSection(body)
-  local wsCols = {}
-  for _, mon in ipairs(monitors) do
-    if not mon.disabled and (mon.mirroredFrom == nil or mon.mirroredFrom == "") then
-      table.insert(wsCols, wsColumn(mon))
+  local visWs, wsNames, byMonitor = {}, {}, {}
+  for _, w in ipairs(workspaces) do
+    if showSpecial or string.sub(w.name or "", 1, 8) ~= "special:" then
+      table.insert(visWs, w)
+      table.insert(wsNames, w.name)
+      byMonitor[w.monitor] = byMonitor[w.monitor] or {}
+      table.insert(byMonitor[w.monitor], w)
     end
   end
 
-  local visWs = visibleWorkspaces()
-  local wsNames, monNames = {}, {}
-  for _, w in ipairs(visWs) do
-    table.insert(wsNames, w.name)
-  end
+  local wsCols, monNames = {}, {}
   for _, mon in ipairs(monitors) do
     if not mon.disabled and (mon.mirroredFrom == nil or mon.mirroredFrom == "") then
       table.insert(monNames, mon.name)
+      local children = {
+        ui.label({ text = mon.name, fontWeight = "bold", fontSize = 12, color = "on_surface_variant" }),
+      }
+      local monWs = byMonitor[mon.name]
+      if monWs and #monWs > 0 then
+        for _, w in ipairs(monWs) do
+          table.insert(children, wsChip(w))
+        end
+      else
+        table.insert(children, ui.label({ text = noctalia.tr("empty_column"), fontSize = 12, color = "on_surface_variant" }))
+      end
+      table.insert(wsCols, ui.dropZone({
+        key = "ws-col-" .. mon.name,
+        accepts = { WS_DRAG },
+        value = mon.name,
+        onDrop = "onWsDropped",
+        gap = 6,
+        padding = 8,
+        radius = 12,
+        fill = "surface_variant/0.15",
+        flexGrow = 1,
+      }, children))
     end
   end
+
   if #wsNames == 0 then
     wsNames = { "—" }
   end
@@ -772,6 +694,9 @@ local function workspaceSection(body)
 end
 
 function render()
+  if not isOpen then
+    return
+  end
   local body = {
     ui.label({
       text = noctalia.tr(activeTab == "advanced" and "advanced.subtitle" or "header.subtitle"),
@@ -801,9 +726,14 @@ function render()
   end
 
   table.insert(body, ui.row({ gap = 8 }, {
-    ui.button({ text = noctalia.tr("apply_all"), variant = "primary", onClick = "applyAllFromBtn" }),
-    ui.button({ text = noctalia.tr("save_defaults"), onClick = "saveDefaultsFromBtn" }),
-    ui.button({ text = noctalia.tr("copy_lua"), onClick = "copyLuaFromBtn" }),
+    ui.button({ text = noctalia.tr("apply_all"), variant = "primary", onClick = applyAll }),
+    ui.button({
+      text = noctalia.tr("save_defaults"),
+      onClick = function()
+        sendCmd({ op = "save_defaults" })
+      end,
+    }),
+    ui.button({ text = noctalia.tr("copy_lua"), onClick = copyLua }),
   }))
 
   panel.render(ui.column({ flexGrow = 1, gap = 12 }, {
@@ -825,15 +755,34 @@ function render()
           render()
         end,
       }),
-      ui.button({ glyph = "refresh", tooltip = noctalia.tr("refresh"), onClick = "onRefreshClicked" }),
-      ui.button({ glyph = "history", tooltip = noctalia.tr("revert"), onClick = "onRevertClicked" }),
-      ui.button({ glyph = "close", tooltip = noctalia.tr("close"), onClick = "onCloseClicked" }),
+      ui.button({
+        glyph = "refresh",
+        tooltip = noctalia.tr("refresh"),
+        onClick = function()
+          sendCmd({ op = "refresh", resync = true })
+        end,
+      }),
+      ui.button({
+        glyph = "history",
+        tooltip = noctalia.tr("revert"),
+        onClick = function()
+          sendCmd({ op = "revert" })
+        end,
+      }),
+      ui.button({
+        glyph = "close",
+        tooltip = noctalia.tr("close"),
+        onClick = function()
+          panel.close()
+        end,
+      }),
     }),
     ui.scroll({ flexGrow = 1, gap = 12 }, body),
   }))
 end
 
 function onOpen(_context)
+  isOpen = true
   refreshConfig()
   syncDrafts()
   render()
@@ -841,6 +790,7 @@ function onOpen(_context)
 end
 
 function onClose()
+  isOpen = false
 end
 
 noctalia.state.watch("monitors.list", function(value)
@@ -855,23 +805,6 @@ noctalia.state.watch("monitors.list", function(value)
   end
 end)
 
-noctalia.state.watch("monitors.resync", function(payload)
-  if type(payload) ~= "table" or type(payload.names) ~= "table" then
-    return
-  end
-  if payload.seq ~= nil and payload.seq == lastResyncSeq then
-    return
-  end
-  lastResyncSeq = payload.seq
-  monitors = noctalia.state.get("monitors.list") or monitors
-  for _, mon in ipairs(monitors) do
-    if table.find(payload.names, mon.name) then
-      initDraft(mon)
-    end
-  end
-  render()
-end)
-
 noctalia.state.watch("monitors.workspaces", function(value)
   if type(value) == "table" then
     workspaces = value
@@ -884,19 +817,24 @@ noctalia.state.watch("monitors.error", function(value)
   render()
 end)
 
-noctalia.state.watch("monitors.status", function(value)
-  if type(value) == "string" then
-    statusMsg = value
-    render()
+noctalia.state.watch("monitors.meta", function(value)
+  if type(value) ~= "table" then
+    return
   end
-end)
-
-noctalia.state.watch("monitors.confirm", function(value)
-  confirmState = value
-  render()
-end)
-
-noctalia.state.watch("monitors.disableScaleChecks", function(value)
-  disableScaleChecks = value == true
+  if type(value.status) == "string" then
+    statusMsg = value.status
+  end
+  confirmState = value.confirm
+  disableScaleChecks = value.disableScaleChecks == true
+  local resync = value.resync
+  if type(resync) == "table" and type(resync.names) == "table" and resync.seq ~= lastResyncSeq then
+    lastResyncSeq = resync.seq
+    monitors = noctalia.state.get("monitors.list") or monitors
+    for _, mon in ipairs(monitors) do
+      if table.find(resync.names, mon.name) then
+        initDraft(mon)
+      end
+    end
+  end
   render()
 end)

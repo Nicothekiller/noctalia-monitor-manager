@@ -5,15 +5,13 @@
 --   monitors.list       array of monitor state tables
 --   monitors.workspaces array of { id, name, monitor }
 --   monitors.error      string or nil
---   monitors.status     last action result for the panel to display
---   monitors.resync     { seq, names } after write-triggered reads
---   monitors.confirm    { active, seconds, label } or nil during auto-revert window
---   monitors.disableScaleChecks boolean from Hyprland debug:disable_scale_checks
+--   monitors.meta       { status, confirm, disableScaleChecks, resync }
 -- Consumes:
 --   monitors.cmd        apply | apply_all | confirm_layout | revert | save_defaults | move | refresh
 -- IPC (target `all`): refresh | revert | confirm | save-defaults | move "<wsId> <monitor>"
 
 local codec = require("./codec.luau")
+local hypr = require("./hypr.luau")
 
 local configHome = noctalia.getenv("XDG_CONFIG_HOME")
 if not configHome or configHome == "" then
@@ -42,116 +40,22 @@ local resyncSeq = 0
 
 local confirmState = nil -- { token, seconds, label } or nil
 local confirmToken = 0
+local meta = {
+  status = nil,
+  confirm = nil,
+  disableScaleChecks = false,
+  resync = nil,
+}
+
+local eventChecks = 0
+local eventTimerPending = false
+local workspaceTimerPending = false
+local focusDirty = false
 
 local reconcile
 local continueRecovery
 local rememberWorkspaces
 local revert
-
-local function setStatus(msg)
-  noctalia.state.set("monitors.status", msg)
-end
-
-local function setError(msg)
-  noctalia.state.set("monitors.error", msg)
-end
-
-local function publishMonitors()
-  for _, mon in ipairs(lastMonitors) do
-    local target = desired[mon.name]
-    if target and target.identity == mon.identity then
-      mon.vrrMode = target.vrr
-      mon.positionPreset = target.positionPreset
-    else
-      mon.vrrMode = nil
-      mon.positionPreset = nil
-    end
-  end
-  noctalia.state.set("monitors.list", lastMonitors)
-end
-
-local function monitorChanged(prev, cur)
-  if not prev then
-    return true
-  end
-  return prev.x ~= cur.x
-    or prev.y ~= cur.y
-    or prev.width ~= cur.width
-    or prev.height ~= cur.height
-    or math.abs((prev.refreshRate or 0) - (cur.refreshRate or 0)) >= 0.5
-    or math.abs((prev.scale or 1) - (cur.scale or 1)) >= 0.005
-    or (prev.transform or 0) ~= (cur.transform or 0)
-    or prev.disabled ~= cur.disabled
-    or prev.mirroredFrom ~= cur.mirroredFrom
-end
-
-local function collectResyncNames(rules, completed, prevByName)
-  local names = {}
-  local seen = {}
-  for i = 1, completed do
-    local name = rules[i].name
-    if not seen[name] then
-      seen[name] = true
-      table.insert(names, name)
-    end
-  end
-  for _, mon in ipairs(lastMonitors) do
-    if not seen[mon.name] and monitorChanged(prevByName[mon.name], mon) then
-      seen[mon.name] = true
-      table.insert(names, mon.name)
-    end
-  end
-  return names
-end
-
-local function emitResync(names)
-  resyncSeq += 1
-  noctalia.state.set("monitors.resync", { seq = resyncSeq, names = names })
-end
-
-local function commandError(command, result)
-  local detail = (result.stderr or "") .. " " .. (result.stdout or "")
-  detail = string.match(string.gsub(detail, "%s+", " "), "^%s*(.-)%s*$") or ""
-  if #detail > 240 then
-    local cut = 241
-    while cut > 1 and bit32.band(string.byte(detail, cut), 0xc0) == 0x80 do
-      cut -= 1
-    end
-    detail = string.sub(detail, 1, cut - 1) .. "..."
-  end
-  return noctalia.tr("err_command_exit", { command = command, code = tostring(result.exitCode) })
-    .. (detail ~= "" and ": " .. detail or "")
-end
-
-local function runCommand(argv, label, cb)
-  local accepted = noctalia.runAsync(argv, function(res)
-    if res.exitCode ~= 0 then
-      cb(false, commandError(label, res))
-    else
-      cb(true, res.stdout or "")
-    end
-  end)
-  if not accepted then
-    cb(false, noctalia.tr("err_no_hyprctl"))
-  end
-end
-
-local function monitorsByName()
-  local byName = {}
-  for _, mon in ipairs(lastMonitors) do
-    byName[mon.name] = mon
-  end
-  return byName
-end
-
-local function sortedMonitorNames(byName)
-  local names = {}
-  for name in pairs(byName) do
-    table.insert(names, name)
-  end
-  table.sort(names)
-  return names
-end
 
 local function cloneMap(tbl)
   local out = {}
@@ -177,6 +81,91 @@ local function cloneDesired(src)
   return out
 end
 
+local function publishMeta(patch)
+  for k, v in pairs(patch) do
+    meta[k] = v
+  end
+  noctalia.state.set("monitors.meta", cloneMap(meta))
+end
+
+local function setStatus(msg)
+  publishMeta({ status = msg })
+end
+
+local function setError(msg)
+  noctalia.state.set("monitors.error", msg)
+end
+
+local function monitorsByName()
+  local byName = {}
+  for _, mon in ipairs(lastMonitors) do
+    byName[mon.name] = mon
+  end
+  return byName
+end
+
+local function sortedNames(tbl)
+  local names = {}
+  for name in pairs(tbl) do
+    table.insert(names, name)
+  end
+  table.sort(names)
+  return names
+end
+
+local function publishMonitors()
+  for _, mon in ipairs(lastMonitors) do
+    local target = desired[mon.name]
+    if target and target.identity == mon.identity then
+      mon.vrrMode = target.vrr
+      mon.positionPreset = target.positionPreset
+    else
+      mon.vrrMode = nil
+      mon.positionPreset = nil
+    end
+  end
+  noctalia.state.set("monitors.list", lastMonitors)
+end
+
+local function publishWorkspaces(ws)
+  local changed = #ws ~= #lastWorkspaces
+  for i, w in ipairs(ws) do
+    local old = lastWorkspaces[i]
+    if changed or w.id ~= old.id or w.name ~= old.name or w.monitor ~= old.monitor then
+      changed = true
+      break
+    end
+  end
+  if changed then
+    lastWorkspaces = ws
+    noctalia.state.set("monitors.workspaces", ws)
+  end
+  return ws
+end
+
+local function collectResyncNames(rules, completed, prevByName)
+  local names, seen = {}, {}
+  for i = 1, completed do
+    local name = rules[i].name
+    if not seen[name] then
+      seen[name] = true
+      table.insert(names, name)
+    end
+  end
+  for _, mon in ipairs(lastMonitors) do
+    if not seen[mon.name] and codec.monitorChanged(prevByName[mon.name], mon) then
+      seen[mon.name] = true
+      table.insert(names, mon.name)
+    end
+  end
+  return names
+end
+
+local function nextResync(names)
+  resyncSeq += 1
+  return { seq = resyncSeq, names = names }
+end
+
 local function takeSnapshot()
   if snapshot ~= nil then
     return
@@ -195,13 +184,16 @@ local function takeSnapshot()
   }
 end
 
-local function cancelConfirm()
+local function clearConfirm(publish)
   if confirmState == nil then
     return
   end
   confirmState = nil
   confirmToken += 1
-  noctalia.state.set("monitors.confirm", nil)
+  meta.confirm = nil
+  if publish ~= false then
+    publishMeta({})
+  end
 end
 
 local function scheduleConfirmTick(token)
@@ -211,40 +203,35 @@ local function scheduleConfirmTick(token)
     end
     if confirmState.seconds > 1 then
       confirmState.seconds -= 1
-      noctalia.state.set("monitors.confirm", {
-        active = true,
-        seconds = confirmState.seconds,
-        label = confirmState.label,
+      publishMeta({
+        confirm = { active = true, seconds = confirmState.seconds, label = confirmState.label },
       })
       scheduleConfirmTick(token)
     elseif writing then
-      -- Wait one more tick if a verification/recovery write is currently active.
       scheduleConfirmTick(token)
     else
-      cancelConfirm()
+      clearConfirm(true)
       if snapshot ~= nil then
         revert(true)
       end
     end
   end)
   if not accepted then
-    cancelConfirm()
+    clearConfirm(true)
     if snapshot ~= nil and not writing then
       revert(true)
     end
   end
 end
 
-local function startConfirmCountdown(label)
-  cancelConfirm()
+local function startConfirmCountdown(label, extraMeta)
+  clearConfirm(false)
   confirmToken += 1
   local token = confirmToken
   confirmState = { token = token, seconds = CONFIRM_SECONDS, label = label }
-  noctalia.state.set("monitors.confirm", {
-    active = true,
-    seconds = CONFIRM_SECONDS,
-    label = label,
-  })
+  local patch = extraMeta and cloneMap(extraMeta) or {}
+  patch.confirm = { active = true, seconds = CONFIRM_SECONDS, label = label }
+  publishMeta(patch)
   scheduleConfirmTick(token)
 end
 
@@ -252,43 +239,15 @@ local function confirmLayout()
   if confirmState == nil then
     return
   end
-  cancelConfirm()
-  setStatus(noctalia.tr("status_confirmed"))
-end
-
-local function publishWorkspaces(data)
-  local ws = {}
-  for _, w in ipairs(data) do
-    if type(w.id) == "number" then
-      table.insert(ws, { id = w.id, name = w.name or tostring(w.id), monitor = w.monitor or "" })
-    end
-  end
-  local changed = #ws ~= #lastWorkspaces
-  for i, w in ipairs(ws) do
-    local old = lastWorkspaces[i]
-    if changed or w.id ~= old.id or w.name ~= old.name or w.monitor ~= old.monitor then
-      changed = true
-      break
-    end
-  end
-  if changed then
-    lastWorkspaces = ws
-    noctalia.state.set("monitors.workspaces", ws)
-  end
-  return ws
+  clearConfirm(false)
+  publishMeta({ status = noctalia.tr("status_confirmed") })
 end
 
 local function fetchWorkspaces(done)
   workspaceDirty = false
   workspaceGeneration += 1
   local generation, topology, displayRead = workspaceGeneration, topologyGeneration, readGeneration
-  local function fail(message)
-    setError(message)
-    if done then
-      done(nil)
-    end
-  end
-  runCommand({ "hyprctl", "workspaces", "-j" }, "hyprctl workspaces", function(ok, outOrErr)
+  hypr.fetchWorkspaces(function(ok, ws, err)
     if generation ~= workspaceGeneration or topology ~= topologyGeneration or displayRead ~= readGeneration then
       workspaceDirty = true
       if done then
@@ -297,15 +256,13 @@ local function fetchWorkspaces(done)
       return
     end
     if not ok then
-      fail(outOrErr)
+      setError(err)
+      if done then
+        done(nil)
+      end
       return
     end
-    local data, err = noctalia.json.decode(outOrErr)
-    if type(data) ~= "table" then
-      fail(noctalia.tr("err_workspaces_parse", { detail = err or "?" }))
-      return
-    end
-    local ws = publishWorkspaces(data)
+    publishWorkspaces(ws)
     if done then
       done(ws)
     elseif not writing then
@@ -314,146 +271,50 @@ local function fetchWorkspaces(done)
   end)
 end
 
-local function parseMonitorList(data)
-  local list = {}
-  local idToName = {}
-  for _, m in ipairs(data) do
-    if type(m.name) == "string" and m.id ~= nil then
-      idToName[tostring(m.id)] = m.name
-    end
-  end
-  for _, m in ipairs(data) do
-    if type(m.name) == "string" then
-      local modes = {}
-      if type(m.availableModes) == "table" then
-        for _, mode in ipairs(m.availableModes) do
-          if type(mode) == "string" then
-            -- hyprctl reports e.g. "1920x1080@60.00Hz"; rules take no Hz.
-            table.insert(modes, (string.gsub(mode, "Hz$", "")))
-          end
-        end
-      end
-      local vrrCapable = nil
-      if type(m.hardwareDetails) == "table" and type(m.hardwareDetails.vrrCapable) == "boolean" then
-        vrrCapable = m.hardwareDetails.vrrCapable
-      end
-      table.insert(list, {
-        name = m.name,
-        identity = table.concat({ m.make or "", m.model or "", m.serial or "", m.description or "" }, "\n"),
-        make = m.make or "",
-        model = m.model or "",
-        description = m.description or "",
-        focused = m.focused == true,
-        disabled = m.disabled == true,
-        width = m.width or 0,
-        height = m.height or 0,
-        refreshRate = m.refreshRate or 0,
-        x = m.x or 0,
-        y = m.y or 0,
-        scale = m.scale or 1,
-        transform = m.transform or 0,
-        vrr = m.vrr == true,
-        vrrCapable = vrrCapable,
-        modes = modes,
-        mirroredFrom = idToName[tostring(m.mirrorOf)],
-        activeWorkspace = type(m.activeWorkspace) == "table" and m.activeWorkspace.id or nil,
-      })
-    end
-  end
-  return list
-end
-
 local function fetchScaleChecks()
-  runCommand({ "hyprctl", "getoption", "debug:disable_scale_checks", "-j" }, "hyprctl getoption", function(ok, outOrErr)
-    if not ok then
-      return
-    end
-    local data = noctalia.json.decode(outOrErr)
-    if type(data) == "table" then
-      noctalia.state.set("monitors.disableScaleChecks", data.bool == true or data.int == 1)
+  hypr.fetchScaleChecks(function(disabled)
+    if meta.disableScaleChecks ~= disabled then
+      publishMeta({ disableScaleChecks = disabled })
     end
   end)
 end
 
-local function fetch(done, refreshWorkspaces)
+local function fetch(done, withWorkspaces)
   if done == nil and (reading or writing) then
     return
   end
   readGeneration += 1
-  local generation = readGeneration
-  local topology = topologyGeneration
-  local workspaceRead = workspaceGeneration
-  if refreshWorkspaces then
+  local generation, topology, workspaceRead = readGeneration, topologyGeneration, workspaceGeneration
+  if withWorkspaces then
     workspaceDirty = false
   end
   reading = true
-  local function finish(ok, err)
-    reading = false
-    if err ~= nil then
-      setError(err)
-    end
-    if done ~= nil then
-      done(ok, err)
-    end
-  end
-  local argv = refreshWorkspaces
-    and { "hyprctl", "--batch", "j/monitors all;j/workspaces" }
-    or { "hyprctl", "monitors", "all", "-j" }
-  runCommand(argv, "hyprctl monitors", function(ok, outOrErr)
+  hypr.fetchMonitors(withWorkspaces, function(ok, monitors, workspaces, err, wsErr)
     if generation ~= readGeneration then
       return
     end
+    reading = false
     if not ok then
-      finish(false, outOrErr)
-      return
-    end
-    local monitorJson, workspaceJson = outOrErr, nil
-    if refreshWorkspaces then
-      monitorJson, workspaceJson = codec.splitBatchJson(outOrErr)
-    end
-    local data, err = noctalia.json.decode(monitorJson or "")
-    if type(data) ~= "table" then
-      finish(false, noctalia.tr("err_monitors_parse", { detail = err or "?" }))
-      return
-    end
-    lastMonitors = parseMonitorList(data)
-    publishMonitors()
-    finish(true)
-    if workspaceJson and not writing and generation == readGeneration and topology == topologyGeneration
-        and workspaceRead == workspaceGeneration then
-      local workspaces, wsError = noctalia.json.decode(workspaceJson)
-      if type(workspaces) == "table" then
-        rememberWorkspaces(publishWorkspaces(workspaces))
-      else
-        setError(noctalia.tr("err_workspaces_parse", { detail = wsError or "?" }))
+      setError(err)
+      if done ~= nil then
+        done(false, err, nil, nil)
       end
+      return
+    end
+    lastMonitors = monitors
+    publishMonitors()
+    local wsFresh = workspaces ~= nil
+      and generation == readGeneration
+      and topology == topologyGeneration
+      and workspaceRead == workspaceGeneration
+    if done ~= nil then
+      done(true, nil, wsFresh and workspaces or nil, wsFresh and wsErr or nil)
+    elseif wsFresh and not writing then
+      rememberWorkspaces(publishWorkspaces(workspaces))
+    elseif wsErr and not writing then
+      setError(wsErr)
     end
   end)
-end
-
-local function applyOne(snippet, cb)
-  if not codec.snippetSafe(snippet) then
-    cb(false, noctalia.tr("err_unsafe_rule"))
-    return
-  end
-  runCommand({ "hyprctl", "eval", snippet }, "hyprctl eval", cb)
-end
-
-local function applyRules(rules, done)
-  local function step(i)
-    if i > #rules then
-      done(true, nil, i - 1)
-      return
-    end
-    applyOne(rules[i].snippet, function(ok, err)
-      if ok then
-        step(i + 1)
-      else
-        done(false, err, i - 1)
-      end
-    end)
-  end
-  step(1)
 end
 
 local function readSaved()
@@ -479,6 +340,14 @@ local function readSaved()
   return rules
 end
 
+local function preserveWorkspaces(prev, target)
+  if prev and prev.identity == target.identity and not prev.disabled and prev.mirror == nil
+      and not target.disabled and target.mirror == nil then
+    target.workspaces = prev.workspaces
+    target.activeWorkspace = prev.activeWorkspace
+  end
+end
+
 local function rememberSaved(force)
   local byName = monitorsByName()
   local updated = false
@@ -489,11 +358,7 @@ local function rememberSaved(force)
         savedSeen[name] = true
         local prev = desired[name]
         if force or not prev then
-          if prev and prev.identity == target.identity and not prev.disabled and prev.mirror == nil
-              and not target.disabled and target.mirror == nil then
-            target.workspaces = prev.workspaces
-            target.activeWorkspace = prev.activeWorkspace
-          end
+          preserveWorkspaces(prev, target)
           desired[name] = target
           updated = true
         end
@@ -534,9 +399,7 @@ local function buildSavedContents(rules)
   end
   table.sort(extended)
   table.sort(mirrored)
-  for _, line in ipairs(mirrored) do
-    table.insert(extended, line)
-  end
+  table.move(mirrored, 1, #mirrored, #extended + 1, extended)
   return configHeader .. table.concat(extended, "\n") .. "\n"
 end
 
@@ -549,14 +412,14 @@ local function saveDefaults()
   local function finish(ok, err)
     writing = false
     if ok then
-      cancelConfirm()
+      clearConfirm(false)
       setError(nil)
-      setStatus(noctalia.tr("status_saved"))
+      publishMeta({ status = noctalia.tr("status_saved") })
     else
       setError(noctalia.tr("err_save_defaults", { detail = err or "?" }))
     end
   end
-  fetch(function(ok, err)
+  fetch(function(ok, err, workspaces, wsErr)
     if not ok then
       finish(false, err)
       return
@@ -568,7 +431,7 @@ local function saveDefaults()
     end
     local byName = monitorsByName()
     local hasExtended = false
-    for _, name in ipairs(sortedMonitorNames(byName)) do
+    for _, name in ipairs(sortedNames(byName)) do
       local mon = byName[name]
       if mon.disabled then
         finish(false, noctalia.tr("err_save_disabled"))
@@ -608,12 +471,15 @@ local function saveDefaults()
     saved, savedSeen = rules, {}
     rememberSaved(true)
     finish(true)
-    fetchWorkspaces()
-  end)
+    if workspaces then
+      rememberWorkspaces(publishWorkspaces(workspaces))
+    elseif wsErr then
+      setError(wsErr)
+    end
+  end, true)
 end
 
 -- Keep the last placement observed while the intended extended state was live.
--- A mirrored or missing output may already have lost its workspaces.
 rememberWorkspaces = function(workspaces)
   local byName = monitorsByName()
   for name, target in pairs(desired) do
@@ -640,38 +506,6 @@ rememberWorkspaces = function(workspaces)
   end
 end
 
-local function dispatchWorkspaceMove(id, monitor, cb)
-  if not codec.outputNameSafe(monitor) then
-    cb(false, noctalia.tr("err_move_invalid_monitor"))
-    return
-  end
-  local cmd = string.format('hl.dsp.workspace.move({ workspace = %d, monitor = "%s" })', id, monitor)
-  if not codec.snippetSafe(cmd) then
-    cb(false, noctalia.tr("err_unsafe_rule"))
-    return
-  end
-  runCommand({ "hyprctl", "dispatch", cmd }, "hyprctl dispatch", cb)
-end
-
-local function showWorkspace(monitorName, wsId, cb)
-  if not codec.outputNameSafe(monitorName) then
-    cb(false, noctalia.tr("err_move_invalid_monitor"))
-    return
-  end
-  -- Recheck monitor and workspace existence inside Hyprland so set_workspace
-  -- cannot implicitly recreate a workspace that was closed in the meantime.
-  local expr = string.format(
-    'local m = hl.get_monitor("%s"); local w = hl.get_workspace(%d); if m and w then if m.set_workspace then m:set_workspace(w) else hl.dispatch(hl.dsp.workspace.move({ workspace = w.id, monitor = m.name })) end end',
-    monitorName,
-    wsId
-  )
-  if not codec.snippetSafe(expr) then
-    cb(false, noctalia.tr("err_unsafe_rule"))
-    return
-  end
-  runCommand({ "hyprctl", "eval", expr }, "hyprctl eval", cb)
-end
-
 -- Move only existing numbered workspaces after a verified return to extend.
 local function restoreWorkspaces(target, current, done)
   local topology = topologyGeneration
@@ -680,8 +514,7 @@ local function restoreWorkspaces(target, current, done)
       done()
       return
     end
-    local moves = {}
-    local active = nil
+    local moves, active = {}, nil
     for _, ws in ipairs(workspaces) do
       if target.workspaces and target.workspaces[ws.id] == ws.name then
         if ws.id == target.activeWorkspace then
@@ -693,42 +526,22 @@ local function restoreWorkspaces(target, current, done)
         end
       end
     end
-    local function moveNext(i)
-      if topology ~= topologyGeneration then
-        done()
-        return
-      end
-      if moves[i] == nil then
-        if active == nil then
-          done()
-          return
-        end
-        workspaceDirty = true
-        showWorkspace(target.name, active, function(ok, err)
-          if not ok then
-            setError(noctalia.tr("err_workspace_show", {
-              ws = tostring(active),
-              name = target.name,
-              detail = err,
-            }))
-          end
-          done()
-        end)
-        return
-      end
-      dispatchWorkspaceMove(moves[i], target.name, function(ok, err)
-        if not ok then
-          setError(noctalia.tr("err_workspace_move", {
-            ws = tostring(moves[i]),
-            name = target.name,
-            detail = err,
-          }))
-        end
-        workspaceDirty = true
-        moveNext(i + 1)
-      end)
+    if #moves == 0 and active == nil then
+      done()
+      return
     end
-    moveNext(1)
+    workspaceDirty = true
+    hypr.restoreWorkspaces(target.name, moves, active, function(ok, err)
+      if not ok then
+        local key = active ~= nil and #moves == 0 and "err_workspace_show" or "err_workspace_move"
+        setError(noctalia.tr(key, {
+          ws = tostring(moves[1] or active),
+          name = target.name,
+          detail = err,
+        }))
+      end
+      done()
+    end)
   end)
 end
 
@@ -739,7 +552,7 @@ local function repairRule(target, mon, byName, enabledCount)
       return nil, "restore_wait_source"
     end
     if mon.disabled then
-      return string.format('hl.monitor({ output = "%s", mirror = "%s", disabled = false })', target.name, target.mirror)
+      return codec.buildSnippet({ output = target.name, mirror = target.mirror })
     end
   elseif target.disabled then
     if mon.mirroredFrom == nil and enabledCount <= 1 then
@@ -755,14 +568,18 @@ local function repairRule(target, mon, byName, enabledCount)
     if mode == "preferred" then
       return nil, "restore_wait_mode"
     end
-    return (string.gsub(target.snippet, 'mode = "[%w@%.]+"', 'mode = "' .. mode .. '"', 1))
+    local parsed = codec.parseSnippet(target.snippet)
+    if parsed then
+      parsed.mode = mode
+      return codec.buildSnippet(parsed)
+    end
   end
   return target.snippet
 end
 
 local function startWrite()
   writing = true
-  readGeneration += 1 -- discard any poll that started before this write
+  readGeneration += 1
   reading = false
   setError(nil)
 end
@@ -775,7 +592,7 @@ local function selectNextRepair(byName)
     end
   end
   local plain, mirror = nil, nil
-  for _, name in ipairs(sortedMonitorNames(desired)) do
+  for _, name in ipairs(sortedNames(desired)) do
     local target = desired[name]
     local mon = byName[name]
     if mon == nil or mon.identity ~= target.identity then
@@ -804,7 +621,6 @@ local function selectNextRepair(byName)
       end
     end
   end
-  -- Repair extended sources before mirrors.
   return plain or mirror
 end
 
@@ -827,7 +643,7 @@ reconcile = function()
       continueRecovery()
     end
   end
-  applyOne(repair.snippet, function(ok, err)
+  hypr.applyOne(repair.snippet, function(ok, err)
     fetch(function(readOk, readErr)
       local mon = readOk and monitorsByName()[target.name]
       if ok and mon and mon.identity == target.identity and codec.matches(target, mon) then
@@ -867,25 +683,24 @@ local function applyManual(rules, label, warningMsg)
     end
     return
   end
-  cancelConfirm()
+  clearConfirm(true)
   local prevByName = monitorsByName()
   local hadSnapshot = snapshot ~= nil
   takeSnapshot()
   startWrite()
-  applyRules(rules, function(ok, err, completed)
+  hypr.applyRules(rules, function(ok, err, completed)
     if not hadSnapshot and completed == 0 then
       snapshot = nil
     end
-    fetch(function(readOk)
+    fetch(function(readOk, _, workspaces, wsErr)
       writing = false
-      local unverified = {}
-      local unverifiedDetails = {}
+      local unverified, unverifiedDetails = {}, {}
+      local metaPatch = {}
       if readOk then
         local current = monitorsByName()
         for i = 1, completed do
           local rule = rules[i]
-          local prevMon = prevByName[rule.name]
-          local mon = current[rule.name]
+          local prevMon, mon = prevByName[rule.name], current[rule.name]
           local prevTarget = desired[rule.name]
           local target = codec.targetFor(rule, current)
           local identityChanged = codec.identifiable(prevMon) and mon ~= nil and prevMon.identity ~= mon.identity
@@ -893,60 +708,52 @@ local function applyManual(rules, label, warningMsg)
           if not target or not mon or identityChanged or mismatch ~= nil then
             desired[rule.name] = nil
             table.insert(unverified, rule.name)
-            local reason
-            if not mon then
-              reason = "output missing"
-            elseif identityChanged then
-              reason = "display identity changed"
-            elseif not target then
-              reason = "missing display identity or invalid rule"
-            else
-              reason = mismatch
-            end
+            local reason = not mon and "output missing"
+              or identityChanged and "display identity changed"
+              or not target and "missing display identity or invalid rule"
+              or mismatch
             table.insert(unverifiedDetails, string.format("%s: %s", rule.name, reason))
           else
-            -- Lock in resolved mode for presets so a later fallback mode does
-            -- not silently become the new target.
             if not target.disabled and target.mirror == nil and target.width == nil then
               target.width, target.height, target.rate = mon.width, mon.height, mon.refreshRate
             end
-            if prevTarget and prevTarget.identity == target.identity and not prevTarget.disabled
-                and prevTarget.mirror == nil and not target.disabled and target.mirror == nil then
-              target.workspaces = prevTarget.workspaces
-              target.activeWorkspace = prevTarget.activeWorkspace
-            end
+            preserveWorkspaces(prevTarget, target)
             desired[rule.name] = target
           end
         end
         publishMonitors()
-        emitResync(collectResyncNames(rules, completed, prevByName))
+        metaPatch.resync = nextResync(collectResyncNames(rules, completed, prevByName))
       else
         for i = 1, completed do
           desired[rules[i].name] = nil
         end
       end
       if not ok then
-        setStatus(noctalia.tr("status_apply_failed"))
+        metaPatch.status = noctalia.tr("status_apply_failed")
         setError(noctalia.tr("err_apply_failed", { detail = err or "" }))
       elseif not readOk or #unverified > 0 then
-        setStatus(noctalia.tr("status_apply_unverified", {
+        metaPatch.status = noctalia.tr("status_apply_unverified", {
           name = #unverified > 0 and table.concat(unverified, ", ") or label,
-        }))
+        })
         if #unverifiedDetails > 0 then
           setError(noctalia.tr("err_verify_mismatch", { detail = table.concat(unverifiedDetails, "; ") }))
         end
       elseif warningMsg and warningMsg ~= "" then
-        setStatus(warningMsg)
+        metaPatch.status = warningMsg
       else
-        setStatus(noctalia.tr("status_applied", { name = label }))
+        metaPatch.status = noctalia.tr("status_applied", { name = label })
       end
       if completed > 0 and snapshot ~= nil then
-        startConfirmCountdown(label)
+        startConfirmCountdown(label, metaPatch)
+      else
+        publishMeta(metaPatch)
       end
-      if readOk then
-        fetchWorkspaces()
+      if workspaces then
+        rememberWorkspaces(publishWorkspaces(workspaces))
+      elseif wsErr and ok and #unverifiedDetails == 0 then
+        setError(wsErr)
       end
-    end)
+    end, true)
   end)
 end
 
@@ -957,7 +764,7 @@ revert = function(isAuto)
     end
     return
   end
-  cancelConfirm()
+  clearConfirm(true)
   if snapshot == nil or #snapshot.rules == 0 then
     setStatus(noctalia.tr("status_nothing_to_revert"))
     return
@@ -966,12 +773,13 @@ revert = function(isAuto)
   local snap = snapshot
   local rules = snap.rules
   startWrite()
-  applyRules(rules, function(ok, err, completed)
-    fetch(function(readOk)
+  hypr.applyRules(rules, function(ok, err, completed)
+    fetch(function(readOk, _, workspaces, wsErr)
       writing = false
       if ok then
         snapshot = nil
       end
+      local metaPatch = {}
       if readOk then
         if ok then
           local current = monitorsByName()
@@ -986,17 +794,20 @@ revert = function(isAuto)
           rememberSaved(false)
           publishMonitors()
         end
-        emitResync(collectResyncNames(rules, completed, prevByName))
+        metaPatch.resync = nextResync(collectResyncNames(rules, completed, prevByName))
       end
       if ok then
-        setStatus(noctalia.tr(isAuto and "status_auto_reverted" or "status_reverted"))
+        metaPatch.status = noctalia.tr(isAuto and "status_auto_reverted" or "status_reverted")
       else
         setError(noctalia.tr("err_revert_failed", { detail = err or "" }))
       end
-      if readOk then
-        fetchWorkspaces()
+      publishMeta(metaPatch)
+      if workspaces then
+        rememberWorkspaces(publishWorkspaces(workspaces))
+      elseif wsErr and ok then
+        setError(wsErr)
       end
-    end)
+    end, true)
   end)
 end
 
@@ -1022,7 +833,7 @@ local function moveWorkspace(ws, monitor)
     setError(noctalia.tr("err_move_invalid_monitor"))
     return
   end
-  dispatchWorkspaceMove(id, monitor, function(ok, err)
+  hypr.moveWorkspace(id, monitor, function(ok, err)
     if not ok then
       setError(noctalia.tr("err_move_failed", { detail = err or "" }))
     else
@@ -1042,42 +853,18 @@ local function manualRefresh(resyncDrafts, silent)
     return
   end
   workspaceDirty = true
-  fetch(function(ok)
+  fetch(function(ok, _, workspaces, wsErr)
     if ok then
-      setError(nil)
+      setError(wsErr)
       if resyncDrafts then
-        emitResync(sortedMonitorNames(monitorsByName()))
+        publishMeta({ resync = nextResync(sortedNames(monitorsByName())) })
+      end
+      if workspaces then
+        rememberWorkspaces(publishWorkspaces(workspaces))
       end
     end
   end, true)
 end
-
-noctalia.state.watch("monitors.cmd", function(cmd)
-  if type(cmd) ~= "table" then
-    return
-  end
-  noctalia.state.set("monitors.cmd", nil)
-  if cmd.op == "apply" and type(cmd.name) == "string" and type(cmd.snippet) == "string" then
-    applyManual({ { name = cmd.name, snippet = cmd.snippet } }, cmd.name)
-  elseif cmd.op == "apply_all" and type(cmd.snippets) == "table" then
-    applyManual(cmd.snippets, "all", type(cmd.warning) == "string" and cmd.warning or nil)
-  elseif cmd.op == "confirm_layout" then
-    confirmLayout()
-  elseif cmd.op == "save_defaults" then
-    saveDefaults()
-  elseif cmd.op == "revert" then
-    revert(false)
-  elseif cmd.op == "move" then
-    moveWorkspace(cmd.ws, cmd.monitor)
-  elseif cmd.op == "refresh" then
-    manualRefresh(cmd.resync == true, cmd.silent == true)
-  end
-end)
-
-local eventChecks = 0
-local eventTimerPending = false
-local workspaceTimerPending = false
-local focusDirty = false
 
 local function scheduleWorkspaceRead()
   if workspaceTimerPending then
@@ -1113,7 +900,7 @@ local function scheduleEventCheck()
     eventTimerPending = false
     if result.exitCode ~= 0 then
       eventChecks = 0
-      setError(commandError("sleep", result))
+      setError(hypr.commandError("sleep", result))
     elseif generation ~= topologyGeneration or reading or writing then
       scheduleEventCheck()
     else
@@ -1163,52 +950,27 @@ function onOutputsChanged()
   requestEventCheck()
 end
 
-local function startEventListener()
-  if not noctalia.commandExists("socat") and not noctalia.commandExists("nc") then
-    setError(noctalia.tr("err_no_listener"))
+noctalia.state.watch("monitors.cmd", function(cmd)
+  if type(cmd) ~= "table" then
     return
   end
-  local started = noctalia.runStream([=[
-    [ -n "$XDG_RUNTIME_DIR" ] && [ -n "$HYPRLAND_INSTANCE_SIGNATURE" ] || { echo listenerUnavailable; exit 1; }
-    socket="$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock"
-    retry=no
-    while :; do
-      if [ -S "$socket" ]; then
-        [ "$retry" = no ] || echo listenerRetry
-        if command -v socat >/dev/null 2>&1; then
-          socat -u "UNIX-CONNECT:$socket" STDOUT
-        else
-          nc -d -U "$socket"
-        fi
-      fi
-      retry=yes
-      sleep 2
-    done
-  ]=], function(line)
-    local event = string.match(line, "^(%w+)>>")
-    if event == "monitoraddedv2" or event == "monitorremovedv2" then
-      onOutputsChanged()
-    elseif event == "configreloaded" then
-      fetchScaleChecks()
-      requestEventCheck()
-    elseif line == "listenerRetry" then
-      requestEventCheck()
-    elseif line == "listenerUnavailable" then
-      setError(noctalia.tr("err_no_listener"))
-    elseif event == "createworkspacev2" or event == "destroyworkspacev2" or event == "moveworkspacev2"
-        or event == "renameworkspace" or event == "workspacev2" or event == "focusedmon"
-        or event == "focusedmonv2" or event == "activespecial" or event == "activespecialv2" then
-      if event == "workspacev2" or event == "focusedmon" or event == "focusedmonv2" then
-        focusDirty = true
-      end
-      workspaceDirty = true
-      scheduleWorkspaceRead()
-    end
-  end)
-  if not started then
-    setError(noctalia.tr("err_no_listener"))
+  noctalia.state.set("monitors.cmd", nil)
+  if cmd.op == "apply" and type(cmd.name) == "string" and type(cmd.snippet) == "string" then
+    applyManual({ { name = cmd.name, snippet = cmd.snippet } }, cmd.name)
+  elseif cmd.op == "apply_all" and type(cmd.snippets) == "table" then
+    applyManual(cmd.snippets, "all", type(cmd.warning) == "string" and cmd.warning or nil)
+  elseif cmd.op == "confirm_layout" then
+    confirmLayout()
+  elseif cmd.op == "save_defaults" then
+    saveDefaults()
+  elseif cmd.op == "revert" then
+    revert(false)
+  elseif cmd.op == "move" then
+    moveWorkspace(cmd.ws, cmd.monitor)
+  elseif cmd.op == "refresh" then
+    manualRefresh(cmd.resync == true, cmd.silent == true)
   end
-end
+end)
 
 function onIpc(event, payload)
   if event == "refresh" then
@@ -1234,11 +996,35 @@ if rules then
 else
   setError(noctalia.tr("err_load_defaults", { detail = loadError or "?" }))
 end
-startEventListener()
+
+hypr.startEventListener({
+  onOutputsChanged = onOutputsChanged,
+  onConfigReloaded = function()
+    fetchScaleChecks()
+    requestEventCheck()
+  end,
+  onRetry = requestEventCheck,
+  onUnavailable = function()
+    setError(noctalia.tr("err_no_listener"))
+  end,
+  onWorkspaceEvent = function(isFocus)
+    if isFocus then
+      focusDirty = true
+    end
+    workspaceDirty = true
+    scheduleWorkspaceRead()
+  end,
+})
+
 fetchScaleChecks()
-fetch(function(ok)
+fetch(function(ok, _, workspaces, wsErr)
   if ok then
     rememberSaved()
+    if workspaces then
+      rememberWorkspaces(publishWorkspaces(workspaces))
+    elseif wsErr then
+      setError(wsErr)
+    end
     local byName = monitorsByName()
     for name, target in pairs(desired) do
       local mon = byName[name]

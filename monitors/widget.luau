@@ -8,11 +8,6 @@ local monitors = noctalia.state.get("monitors.list") or {}
 local workspaces = noctalia.state.get("monitors.workspaces") or {}
 local errMsg = noctalia.state.get("monitors.error")
 
-local function showSpecialEnabled()
-  local v = noctalia.getConfig("show_special")
-  return type(v) == "boolean" and v or false
-end
-
 local function render()
   if #monitors == 0 then
     local hasError = errMsg ~= nil and errMsg ~= ""
@@ -21,20 +16,17 @@ local function render()
     barWidget.setTooltip(hasError and noctalia.tr("widget_error", { detail = errMsg }) or noctalia.tr("title"))
     return
   end
-  local includeSpecial = showSpecialEnabled()
-  local parts = {}
-  local tips = {}
+  local includeSpecial = noctalia.getConfig("show_special") == true
+  local counts = {}
+  for _, w in ipairs(workspaces) do
+    if includeSpecial or string.sub(w.name or "", 1, 8) ~= "special:" then
+      counts[w.monitor] = (counts[w.monitor] or 0) + 1
+    end
+  end
+  local parts, tips = {}, {}
   for _, mon in ipairs(monitors) do
-    local count = 0
-    for _, w in ipairs(workspaces) do
-      if w.monitor == mon.name and (includeSpecial or string.sub(w.name or "", 1, 8) ~= "special:") then
-        count += 1
-      end
-    end
-    local mark = mon.focused and "●" or "○"
-    if mon.disabled then
-      mark = "✕"
-    end
+    local count = counts[mon.name] or 0
+    local mark = mon.disabled and "✕" or (mon.focused and "●" or "○")
     table.insert(parts, string.format("%s%d", mark, count))
     local detail
     if mon.disabled then
