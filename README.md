@@ -8,12 +8,16 @@ to a single Lua file after you have applied and checked it.
 
 ```
 catalog.toml          source catalog (single plugin for now)
+flake.nix             Nix devShell (lune, luau) and offline test check
 monitors/             the plugin (id `nic/monitors`)
   plugin.toml
-  service.luau        handles display events, saved defaults, and workspace moves
-  panel.luau          board panel (id `nic/monitors:board`)
+  codec.luau          shared rule codec, mode/geometry helpers, and draft validation
+  service.luau        handles display events, saved defaults, auto-revert, and workspace moves
+  panel.luau          board panel (id `nic/monitors:board`) with Displays and Advanced tabs
   widget.luau         bar widget summary, click opens the board
   translations/en.json
+tests/
+  run.luau            offline mock test suite (Lune)
 ```
 
 ## Develop
@@ -58,8 +62,11 @@ session-only. **Copy Lua** exports panel drafts.
 ## Test
 
 ```
+noctalia plugins lint monitors
+nix develop -c lune run tests/run.luau
 noctalia msg plugin nic/monitors:state all refresh
 noctalia msg plugin nic/monitors:state all move "3 DP-1"
+noctalia msg plugin nic/monitors:state all confirm
 noctalia msg plugin nic/monitors:state all revert
 ```
 

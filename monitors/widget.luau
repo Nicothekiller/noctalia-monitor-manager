@@ -4,12 +4,13 @@
 
 local monitors = noctalia.state.get("monitors.list") or {}
 local workspaces = noctalia.state.get("monitors.workspaces") or {}
+local errMsg = noctalia.state.get("monitors.error")
 
 local function render()
   if #monitors == 0 then
     barWidget.setGlyph("device-desktop")
-    barWidget.setText("…")
-    barWidget.setTooltip(noctalia.tr("title"))
+    barWidget.setText(errMsg and "!" or "…")
+    barWidget.setTooltip(errMsg and noctalia.tr("widget_error", { detail = errMsg }) or noctalia.tr("title"))
     return
   end
   local parts = {}
@@ -32,8 +33,11 @@ local function render()
     end
     table.insert(tips, detail)
   end
+  if errMsg ~= nil and errMsg ~= "" then
+    table.insert(tips, noctalia.tr("widget_error", { detail = errMsg }))
+  end
   barWidget.setGlyph("device-desktop")
-  barWidget.setText(table.concat(parts, " "))
+  barWidget.setText(table.concat(parts, " ") .. (errMsg and errMsg ~= "" and " !" or ""))
   barWidget.setTooltip(table.concat(tips, "\n"))
 end
 
@@ -49,6 +53,11 @@ noctalia.state.watch("monitors.workspaces", function(value)
     workspaces = value
     render()
   end
+end)
+
+noctalia.state.watch("monitors.error", function(value)
+  errMsg = value
+  render()
 end)
 
 render()
